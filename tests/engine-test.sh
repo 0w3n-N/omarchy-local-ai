@@ -2211,4 +2211,18 @@ stopped.clear()
 stop_unless_used("held", "shared")
 check("a hold ends when the holder's input closes", holder.returncode == 0 and stopped == ["held"], repr((holder.returncode, stopped)))
 os.unlink(a.clients_path())
+
+# Every image that puts Caddy in front of a server runs under a read-only root without TLS:
+# its Caddyfile must turn off admin, auto HTTPS, config persistence and storage cleaning, or
+# Caddy's startup TLS cleaner tries to create $XDG_DATA_HOME/caddy/{instance.uuid,locks}.
+caddyfiles = sorted((Path(os.environ["ENGINE_ROOT"]) / "images").glob("*/Caddyfile"))
+check("Caddy-fronted images have Caddyfiles to check", bool(caddyfiles))
+for caddyfile in caddyfiles:
+  rel = caddyfile.relative_to(os.environ["ENGINE_ROOT"])
+  body = "\n".join(line for line in caddyfile.read_text().splitlines() if not line.lstrip().startswith("#"))
+  match = re.match(r"\s*\{([^}]*)\}", body)
+  opts = {line.strip() for line in (match.group(1).splitlines() if match else ()) if line.strip()}
+  needed = {"admin off", "auto_https off", "persist_config off", "storage_clean_interval off"}
+  check(f"{rel} disables admin, auto HTTPS, config persistence and storage cleaning for read-only root",
+        needed.issubset(opts), f"missing {sorted(needed - opts)}")
 PY
