@@ -1342,7 +1342,8 @@ def load_catalog():
 
 
 def runtime_supports(runtime, gpu):
-  """Whether the runtime's image works on this GPU: its vendor, or its class, is in `gpus`."""
+  """Whether the runtime's image works on this GPU: its vendor, its class, or
+  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`."""
   if bool(runtime.get("pair")) != (gpu.get("nodes", 1) == 2):
     return False
   if runtime_is_cpu(runtime):
@@ -1350,6 +1351,8 @@ def runtime_supports(runtime, gpu):
   if gpu["vendor"] == "cpu":
     return False
   gpus = runtime.get("gpus", [])
+  if gpu["vendor"] == "nvidia" and not gpu.get("unified") and "nvidia-discrete" in gpus:
+    return True
   return gpu["vendor"] in gpus or gpu_class(gpu["family"]) in gpus
 
 

@@ -301,6 +301,13 @@ check("best entries require exactly one of ram_class or vram_class, and hardware
 check("a runtime runs on the vendors and classes it lists, and no other",
       a.runtime_supports(dict(runtime, gpus=["intel"]), lunar[0]) and a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), arc[0])
       and not a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), lunar[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), arc[0]))
+check("nvidia-discrete matches discrete NVIDIA GPUs without matching unified NVIDIA, AMD or Intel",
+      a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), nv_cards[0])
+      and a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), nv_cards[1])
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), {"vendor": "nvidia", "family": "nvidia-gb10", "unified": True})
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), {"vendor": "nvidia", "family": "nvidia-n1x", "unified": True})
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), dgpu_card)
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), arc[0]))
 check("a recipe nobody measured on this machine is available when its runtime runs here and it fits",
       a.compatibility(SimpleNamespace(recipes={"model": recipe}, runtimes={"server": dict(runtime, gpus=["intel"])}), "model", profile, arc[0])[0] is not None)
 check("a runtime's gpus must be vendors or GPU classes its devices reach",
