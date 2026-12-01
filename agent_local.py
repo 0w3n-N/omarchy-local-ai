@@ -2828,20 +2828,23 @@ def _pick_to_stop(holders, gap):
   return chosen
 
 
-def make_room(variant, gpu, keep):
+def make_room(variant, gpu, profile, keep):
   """Stop running models as needed so `variant` has enough free RAM and GPU memory to start."""
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     raise gpu_short_error(variant, gpu)
+  peer_gap = 0.0
   if gpu.get("nodes") == 2:
     pair_limits(gpu["peer"])
-    peer_headroom(gpu["peer"], variant)
+    peer_avail = gib(pair_python(gpu["peer"], "node()", timeout=10)["ram_available"])
+    peer_gap = max(0.0, variant["peak_ram_gib"] + RESERVE_GIB - peer_avail)
   available, gpu_free = free_memory(gpu)
   ram_gap = max(0.0, start_needs_gib(variant) - available)
   gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
-  if ram_gap <= 0 and gpu_gap <= 0:
+  if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
     return False
   discrete_vram = gpu.get("vendor") == "nvidia" and not gpu.get("unified")
   gpu_device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+  has_discrete_nv = any(card.get("vendor") == "nvidia" and not card.get("unified") for card in profile.get("gpus", []))
   held = {}
   for rid in known_models():
     if rid == keep:
@@ -2850,29 +2853,43 @@ def make_room(variant, gpu, keep):
     if props.get("ActiveState") not in ("active", "activating", "reloading") or not props.get("ControlGroup"):
       continue
     cgroup = props["ControlGroup"]
+    manifest = load_model(rid) or {}
+    try:
+      model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+    except LocalError:
+      model_gpu = {}
+    need_ram_measure = ram_gap > 0 or peer_gap > 0 or (not discrete_vram and gpu_gap > 0)
+    if need_ram_measure:
+      raw_ram = held_bytes(cgroup)
+      if has_discrete_nv:
+        raw_ram = max(0, raw_ram - held_vram_bytes(cgroup))
+      r = gib(raw_ram)
+    else:
+      r = 0.0
     if discrete_vram:
       g = gib(held_vram_bytes(cgroup, device=gpu_device))
-      r = max(0.0, gib(held_bytes(cgroup) - held_vram_bytes(cgroup))) if ram_gap > 0 else 0.0
+    elif (gpu.get("vendor") != "cpu"
+          and model_gpu.get("vendor") == gpu.get("vendor")
+          and model_gpu.get("render_node") == gpu.get("render_node")
+          and manifest.get("variant", {}).get("peak_gpu_gib", 0) > 0):
+      g = r
     else:
-      r = gib(held_bytes(cgroup))
-      manifest = load_model(rid) or {}
-      g = r if manifest.get("variant", {}).get("peak_gpu_gib", 0) > 0 else 0.0
-    held[rid] = (r, g)
-  single = [(rid, r + g) for rid, (r, g) in held.items() if r >= ram_gap and g >= gpu_gap and (r > 0 or g > 0)]
+      g = 0.0
+    p = r if (peer_gap > 0 and manifest.get("pair")) else 0.0
+    held[rid] = (r, g, p)
+  single = [(rid, r + g) for rid, (r, g, p) in held.items()
+            if r >= ram_gap and g >= gpu_gap and p >= peer_gap and (r > 0 or g > 0 or p > 0)]
   if single:
     to_stop = [min(single, key=lambda item: item[1])[0]]
   else:
     to_stop = []
-    if gpu_gap > 0:
-      to_stop = _pick_to_stop({rid: g for rid, (_, g) in held.items()}, gpu_gap)
-      if not to_stop:
-        return False
-    need_ram = ram_gap - sum(held[rid][0] for rid in to_stop)
-    if need_ram > 0:
-      more = _pick_to_stop({rid: r for rid, (r, _) in held.items() if rid not in to_stop}, need_ram)
-      if not more:
-        return False
-      to_stop += more
+    for idx, gap in ((2, peer_gap), (1, gpu_gap), (0, ram_gap)):
+      remaining_gap = gap - sum(held[rid][idx] for rid in to_stop)
+      if remaining_gap > 0:
+        more = _pick_to_stop({rid: sizes[idx] for rid, sizes in held.items() if rid not in to_stop}, remaining_gap)
+        if not more:
+          return False
+        to_stop += more
   for rid in to_stop:
     say(f"Stopping {rid} to make room")
     stop_unit(rid)
@@ -4935,7 +4952,7 @@ def _start(args, catalog, profile):
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
   try:
-    if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, keep=rid):
+    if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, profile, keep=rid):
       write_status(catalog, profile, {rid: "activating"})
     before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
   except LocalError as error:
