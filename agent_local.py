@@ -10,6 +10,7 @@ server answers only with the key. See docs/engine.md.
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import fnmatch
 import hashlib
@@ -114,7 +115,7 @@ GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
 MIN_AMD_UNIFIED_CU = 8
 # Intel integrated graphics on the xe kernel driver (Lunar Lake and newer) is a GPU here. Those
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
-INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v"}
+INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20b": "intel-arc-b580"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
 VENDORS = ("amd", "intel", "nvidia")
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
@@ -336,6 +337,45 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
   return gpus
 
 
+# xe's DRM_IOCTL_XE_DEVICE_QUERY (_IOWR('d', 0x40), a 40-byte struct drm_xe_device_query) asking for
+# DRM_XE_DEVICE_QUERY_MEM_REGIONS: each region is 88 bytes, VRAM being memory class 1. It needs no
+# privilege, and is the only place xe gives a card's VRAM size: sysfs has none, and BAR 2 is the
+# resizable BAR's size, not the memory's.
+XE_DEVICE_QUERY = (3 << 30) | (40 << 16) | (ord("d") << 8) | 0x40
+XE_QUERY_MEM_REGIONS = 1
+XE_MEM_REGION_VRAM = 1
+
+
+def xe_vram(render_node):
+  """(total, used) bytes of an xe card's VRAM, from the driver's memory-region query, or None."""
+  try:
+    fd = os.open(render_node, os.O_RDWR | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    head = bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, 0, 0, 0, 0))
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, head)
+    size = struct.unpack_from("<QII", head)[2]
+    if size < 8:
+      return None
+    buffer = ctypes.create_string_buffer(size)
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, size, ctypes.addressof(buffer), 0, 0)))
+    data = buffer.raw
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+  total = used = 0
+  for index in range(struct.unpack_from("<I", data)[0]):
+    if 8 + (index + 1) * 88 > len(data):
+      break
+    mem_class, _, _, region_total, region_used = struct.unpack_from("<HHIQQ", data, 8 + index * 88)
+    if mem_class == XE_MEM_REGION_VRAM:
+      total += region_total
+      used += region_used
+  return (total, used) if total else None
+
+
 def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
   gpus = []
   try:
@@ -351,10 +391,32 @@ def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
     pci_id = _read(os.path.join(device, "device"))
     # Integrated graphics is always the device at 00:02.0; an Arc card has memory of its own.
     # The older i915 driver's GPUs are left out: too slow for the models to be worth it.
-    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id or os.path.basename(os.path.realpath(device)) != "0000:00:02.0"
+    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id
         or os.path.basename(os.path.realpath(os.path.join(device, "driver"))) != "xe"):
       continue
     family = INTEL_FAMILIES.get(pci_id, f"intel-xe-{pci_id.removeprefix('0x')}")
+    address = os.path.basename(os.path.realpath(device))
+    if address != "0000:00:02.0":
+      # An Arc card holds a model in its own VRAM, judged like any discrete card; one whose
+      # memory xe won't report is left out.
+      vram = xe_vram(f"/dev/dri/{render}")
+      if not vram:
+        continue
+      vram_gib = round(gib(vram[0]), 2)
+      gpus.append({
+        "vendor": "intel",
+        "family": family,
+        "render_node": f"/dev/dri/{render}",
+        "vram_gib": vram_gib,
+        "gtt_gib": 0,
+        "unified": False,
+        "memory_gib": vram_gib,
+        "max_memory_gib": vram_gib,
+        "vram_class": vram_class(vram_gib),
+        "pdev": address,
+        "sysfs": "",
+      })
+      continue
     gpus.append({
       "vendor": "intel",
       "family": family,
@@ -442,8 +504,8 @@ def gpu_rank(gpu):
 
 
 def discrete_gpu(gpu):
-  """A card with its own VRAM, a discrete NVIDIA or AMD GPU: its weights live apart from host RAM."""
-  return gpu.get("vendor") in ("nvidia", "amd") and not gpu.get("unified", True)
+  """A card with its own VRAM, a discrete NVIDIA, AMD or Intel GPU: its weights live apart from host RAM."""
+  return gpu.get("vendor") in ("nvidia", "amd", "intel") and not gpu.get("unified", True)
 
 
 def discrete_variant(variant):
@@ -483,7 +545,7 @@ def gpu_memory_ceiling_gib(gpu, ram_gib):
   has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], ram_gib - RESERVE_GIB), 2)
-  if gpu["vendor"] == "intel":
+  if gpu["vendor"] == "intel" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
   return gpu["memory_gib"]
 
@@ -1460,7 +1522,7 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
 
 def match_class(best, profile, gpu, field="recipes"):
   """The class this machine takes its `field` list from: its own GPU class at its memory class
-  (ram_class for unified GPUs, vram_class for discrete NVIDIA and AMD GPUs), or, where that lists none,
+  (ram_class for unified GPUs, vram_class for discrete GPUs), or, where that lists none,
   the nearest smaller memory class of the same GPU that does. A bigger machine recommends what
   a smaller one does until best.toml says otherwise, so a recommendation needs measuring only
   on the smallest machine that makes it."""
@@ -2816,6 +2878,10 @@ def free_memory(gpu):
   elif gpu.get("sysfs"):
     used = int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0) + int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
     gpu_free = gpu["memory_gib"] - gib(used)
+  elif gpu["vendor"] == "intel" and discrete_gpu(gpu):
+    vram = xe_vram(gpu["render_node"])
+    if vram:
+      gpu_free = gib(vram[0] - vram[1])
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
   elif gpu["vendor"] == "nvidia" and not gpu.get("unified"):
@@ -4785,9 +4851,13 @@ def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
   return _nvidia_compute_vram_bytes(pids, device=device)
 
 
-def amd_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"):
-  """Discrete AMD VRAM held by the processes of one cgroup on the card at PCI address `pdev`, from
-  each GPU client's drm-memory-vram in fdinfo, counted once per client however many descriptors
+# What each driver calls a client's VRAM in fdinfo: amdgpu's drm-memory-vram, xe's resident vram0.
+FDINFO_VRAM_KEYS = ("drm-memory-vram", "drm-resident-vram0")
+
+
+def drm_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+  """Discrete AMD or Intel VRAM held by the processes of one cgroup on the card at PCI address
+  `pdev`, from each GPU client's VRAM in fdinfo, counted once per client however many descriptors
   share it."""
   base = os.path.join(cgroup_root, cgroup.lstrip("/"))
   clients = {}
@@ -4805,7 +4875,7 @@ def amd_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"
           key, _, value = line.partition(":")
           fields[key] = value.strip()
         client = fields.get("drm-client-id")
-        vram = fields.get("drm-memory-vram", "").split()
+        vram = next((fields[key] for key in FDINFO_VRAM_KEYS if key in fields), "").split()
         if client and fields.get("drm-pdev") == pdev and vram and vram[0].isdigit():
           clients[client] = int(vram[0]) * (1024 if vram[1:] == ["KiB"] else 2**20 if vram[1:] == ["MiB"] else 1)
   return sum(clients.values())
@@ -4813,8 +4883,8 @@ def amd_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"
 
 def gpu_held_vram_bytes(cgroup, gpu):
   """The VRAM one cgroup holds on a discrete GPU, from the driver of its vendor."""
-  if gpu.get("vendor") == "amd":
-    return amd_held_vram_bytes(cgroup, gpu.get("pdev", ""))
+  if gpu.get("vendor") in ("amd", "intel"):
+    return drm_held_vram_bytes(cgroup, gpu.get("pdev", ""))
   return held_vram_bytes(cgroup, device=gpu.get("nvidia_uuid") or gpu.get("nvidia_index"))
 
 

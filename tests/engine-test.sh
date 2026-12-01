@@ -192,8 +192,20 @@ for address, render, device in (("0000:00:02.0", "renderD128", "0xb080"), ("0000
   (drm / "devices" / address / "driver").symlink_to(drm / "drivers" / "xe")
   (drm / render).mkdir()
   (drm / render / "device").symlink_to(drm / "devices" / address)
-with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "no-limit")):
+with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "no-limit")), patch.object(a, "xe_vram", return_value=None):
   arc = a.intel_gpus(64, str(drm))
+with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "no-limit")), \
+     patch.object(a, "xe_vram", side_effect=lambda node: (int(11.93 * 2**30), 2**29) if node == "/dev/dri/renderD129" else None):
+  arc_card = a.intel_gpus(64, str(drm))
+check("an Arc card on xe is a discrete GPU judged by the VRAM xe reports, beside the unified iGPU",
+      [(g["render_node"], g["unified"], g["memory_gib"], g.get("vram_class"), g.get("pdev")) for g in arc_card] == [
+        ("/dev/dri/renderD128", True, 48, None, None), ("/dev/dri/renderD129", False, 11.93, 12, "0000:03:00.0")]
+      and a.discrete_gpu(arc_card[1]) and not a.discrete_gpu(arc_card[0]), str(arc_card))
+with patch.object(a, "xe_vram", return_value=(int(11.93 * 2**30), 2**29)), patch.object(a, "meminfo", return_value={"MemAvailable": 40 * 2**30}):
+  check("free memory on an Arc card is the VRAM xe reports less what it reports used",
+        a.free_memory(arc_card[1])[0] == 40.0 and abs(a.free_memory(arc_card[1])[1] - 11.43) < 0.01)
+check("an Arc card's ceiling is its VRAM, not a share of RAM", a.gpu_memory_ceiling_gib(arc_card[1], 64) == 11.93)
+check("xe's memory query on something that isn't an xe render node gives nothing", a.xe_vram(os.devnull) is None and a.xe_vram("/nonexistent") is None)
 check("an Arc B390 is a unified GPU with three quarters of RAM, and a card beside it is not", [(g["family"], g["render_node"], g["memory_gib"]) for g in arc] == [("intel-arc-b390", "/dev/dri/renderD128", 48)])
 (drm / "pages-limit").write_text(str(32 * 2**30 // os.sysconf("SC_PAGE_SIZE")))
 with patch.object(a, "TTM_PAGES_LIMIT", str(drm / "pages-limit")):
@@ -272,9 +284,11 @@ for pid, fds in (("4242", {"3": ("7", amd_card["pdev"], "4194304 KiB"), "4": ("7
   (amd_proc / pid / "fdinfo").mkdir(parents=True)
   for fd, (client, pdev, vram) in fds.items():
     (amd_proc / pid / "fdinfo" / fd).write_text(f"drm-driver:\tamdgpu\ndrm-pdev:\t{pdev}\ndrm-client-id:\t{client}\ndrm-memory-vram:\t{vram}\n")
+(amd_proc / "4243" / "fdinfo" / "7").write_text("drm-driver:\txe\ndrm-pdev:\t0000:0a:00.0\ndrm-client-id:\t21\ndrm-total-vram0:\t3 GiB\ndrm-resident-vram0:\t2097152 KiB\n")
+check("an xe client's resident VRAM counts for an Arc card", a.drm_held_vram_bytes("/unit", "0000:0a:00.0", str(amd_cg), str(amd_proc)) == 2 * 2**30)
 check("discrete AMD VRAM held by a cgroup counts each GPU client once, on that card only",
-      a.amd_held_vram_bytes("/unit", amd_card["pdev"], str(amd_cg), str(amd_proc)) == 5 * 2**30)
-with patch.object(a, "amd_held_vram_bytes", return_value=3 * 2**30) as amd_vram, patch.object(a, "held_vram_bytes", side_effect=AssertionError("AMD VRAM isn't NVIDIA's")):
+      a.drm_held_vram_bytes("/unit", amd_card["pdev"], str(amd_cg), str(amd_proc)) == 5 * 2**30)
+with patch.object(a, "drm_held_vram_bytes", return_value=3 * 2**30) as amd_vram, patch.object(a, "held_vram_bytes", side_effect=AssertionError("AMD VRAM isn't NVIDIA's")):
   check("the VRAM a model holds on a discrete AMD card comes from fdinfo, by the card's PCI address",
         a.gpu_held_vram_bytes("/unit", amd_card) == 3 * 2**30 and amd_vram.call_args.args == ("/unit", amd_card["pdev"]))
 
