@@ -445,13 +445,24 @@ with (patch.object(a, "pair_limits"),
       patch.object(a, "free_memory", return_value=(20.0, 20.0)),
       patch.object(a, "known_models", return_value=["old_pair"]),
       patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/old_pair"}),
-      patch.object(a, "load_model", return_value={"pair": {"nodes": 2}, "variant": {"peak_gpu_gib": 80}}),
+      patch.object(a, "load_model", return_value={"pair": {"nodes": 2, "peer": "spark-2"}, "variant": {"peak_gpu_gib": 80}}),
       patch.object(a, "held_bytes", return_value=80 * 2**30),
       patch.object(a, "stop_unit") as stop,
       patch.object(a, "evict_idle_weights")):
-  check("make_room stops a running paired model when switching to another paired model",
+  check("make_room stops a running paired model on the same peer when switching to another paired model",
         a.make_room({"peak_ram_gib": 80, "peak_gpu_gib": 80}, pair_gpu, {"gpus": [pair_gpu], "ram_gib": 128}, keep="new_pair")
         and [c.args[0] for c in stop.call_args_list] == ["old_pair"])
+with (patch.object(a, "pair_limits"),
+      patch.object(a, "pair_python", return_value={"ram_available": 20 * 2**30}),
+      patch.object(a, "free_memory", return_value=(100.0, 100.0)),
+      patch.object(a, "known_models", return_value=["other_pair"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/other_pair"}),
+      patch.object(a, "load_model", return_value={"pair": {"nodes": 2, "peer": "spark-old"}, "variant": {"peak_gpu_gib": 80}}),
+      patch.object(a, "held_bytes", return_value=80 * 2**30),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room does not stop a paired model linked to a different peer to satisfy the new peer's gap",
+        not a.make_room({"peak_ram_gib": 80, "peak_gpu_gib": 80}, pair_gpu, {"gpus": [pair_gpu], "ram_gib": 128}, keep="new_pair")
+        and not stop.called)
 with patch.object(a.subprocess, "run", side_effect=lambda argv, **_: SimpleNamespace(returncode=0, stdout="123, 2048\n" if "-i" in argv and argv[argv.index("-i") + 1] == "GPU-1" else "123, 9999\n")):
   check("_nvidia_compute_vram_bytes passes -i device to isolate per-GPU VRAM",
         a._nvidia_compute_vram_bytes(["123"], device="GPU-1") == 2 * 2**30

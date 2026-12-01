@@ -2875,7 +2875,8 @@ def make_room(variant, gpu, profile, keep):
       g = r
     else:
       g = 0.0
-    p = r if (peer_gap > 0 and manifest.get("pair")) else 0.0
+    pair_setup = (pair_manifest(rid) if os.path.exists(pair_setup_path(rid)) else manifest).get("pair") or {}
+    p = r if (peer_gap > 0 and pair_setup.get("peer") == gpu.get("peer")) else 0.0
     held[rid] = (r, g, p)
   single = [(rid, r + g) for rid, (r, g, p) in held.items()
             if r >= ram_gap and g >= gpu_gap and p >= peer_gap and (r > 0 or g > 0 or p > 0)]
