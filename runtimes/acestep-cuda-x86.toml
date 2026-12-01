@@ -6,9 +6,9 @@
 # its models, loads one only when asked for a song and frees it after, so it holds no GPU
 # memory between songs and is checked by the models it found (api = "acestep") instead of
 # /v1/models.
-image = "ghcr.io/omacom/omarchy-local-ai/acestep-cuda-x86@sha256:62d853edf264495f07155f6bcee8f825450707e42be0e79e1404659edc147fd5"
+image = "ghcr.io/omacom/omarchy-local-ai/acestep-cuda-x86@sha256:7e5bdcc416f9c5cbd4f6d4a7a566b36c6c5a94641f7895f85d06a046babfbd29"
 tier = "third-party"
-review = "reviews/acestep-cuda-x86-62d853edf264.toml"
+review = "reviews/acestep-cuda-x86-7e5bdcc416f9.toml"
 api = "acestep"
 port = 8085
 command = ["ace-server", "--host", "0.0.0.0", "--port", "8085"]

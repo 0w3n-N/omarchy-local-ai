@@ -3,9 +3,9 @@
 # sdcpp and sdcpp-cuda, from images/sdcpp-cuda-x86: the key from SD_API_KEY and a clean
 # stop on SIGTERM. The driver's libcuda arrives through CDI; the image carries only cudart
 # and cuBLAS.
-image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-cuda-x86@sha256:770397cff161a5515d29a8a30d4949450f13d9b5e9cb2b9740c77d317b7982a5"
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-cuda-x86@sha256:58bc4a16ece15372689a97b8d0be9b48e43f4c0a2f120b364bcfbc90572cb6ee"
 tier = "third-party"
-review = "reviews/sdcpp-cuda-x86-770397cff161.toml"
+review = "reviews/sdcpp-cuda-x86-58bc4a16ece1.toml"
 api = "sdcpp"
 port = 1234
 command = ["sd-server", "--listen-ip", "0.0.0.0", "--listen-port", "1234"]
