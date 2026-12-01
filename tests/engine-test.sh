@@ -473,6 +473,30 @@ with (patch.object(a, "free_memory", return_value=(108.0, 1.0)),
       patch.object(a, "stop_unit") as stop):
   check("make_room stops nothing when even stopping every model wouldn't free enough",
         not a.make_room(h3_var, nv_gpu, nv_profile, keep="h3") and not stop.called)
+# On a discrete AMD or Intel card, the VRAM each model holds comes from fdinfo by the card's PCI
+# address: a model on another card holds none of it and keeps running.
+card_props = dict(props_map, other={"ActiveState": "active", "ControlGroup": "/other"})
+card_vram = {("/flux2", "0000:03:00.0"): int(8.1 * 2**30), ("/z", "0000:03:00.0"): int(10.7 * 2**30), ("/other", "0000:0b:00.0"): 12 * 2**30}
+seen_pdevs = []
+def fake_card_vram(cg, pdev):
+  seen_pdevs.append(pdev)
+  return card_vram.get((cg, pdev), 0)
+for vendor, need, free_vram, expected in (("amd", 15, 2.0, ["z", "flux2"]), ("intel", 11.5, 3.0, ["z"])):
+  card_gpu = {"vendor": vendor, "family": f"{vendor}-card", "memory_gib": 15.92, "max_memory_gib": 15.92, "vram_class": 16,
+              "unified": False, "pdev": "0000:03:00.0", "render_node": "/dev/dri/renderD129", "sysfs": ""}
+  seen_pdevs.clear()
+  with (patch.object(a, "free_memory", return_value=(40.0, free_vram)),
+        patch.object(a, "known_models", return_value=list(card_props)),
+        patch.object(a, "unit_props", side_effect=lambda rid, *_: card_props[rid]),
+        patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+        patch.object(a, "drm_held_vram_bytes", side_effect=fake_card_vram),
+        patch.object(a, "held_vram_bytes", side_effect=AssertionError("not an NVIDIA card")),
+        patch.object(a, "stop_unit") as stop,
+        patch.object(a, "evict_idle_weights")):
+    check(f"make_room on a discrete {vendor.upper() if vendor == 'amd' else 'Intel'} card stops only the models holding its VRAM, leaving one on another card",
+          a.make_room({"peak_ram_gib": 4, "peak_gpu_gib": need}, card_gpu, {"gpus": [card_gpu], "ram_gib": 64}, keep="h3")
+          and [c.args[0] for c in stop.call_args_list] == expected
+          and set(seen_pdevs) == {"0000:03:00.0"}, str([c.args[0] for c in stop.call_args_list]))
 with (patch.object(a, "free_memory", return_value=(4.0, 24.0)),
       patch.object(a, "known_models", return_value=["nv_model"]),
       patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/nv"}),
