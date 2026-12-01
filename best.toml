@@ -99,6 +99,18 @@ gpu = "amd-strix-point"
 ram_class = 64
 videos = ["minimax-h3-sdcpp"]
 
+# On an RX 9060 XT (16 GB VRAM, 16 GB RAM), every model sits in the card's own VRAM through the
+# same Vulkan images as the APUs: Inkling 2 Mini's IQ3_S build at 64K context with a q8_0 KV cache
+# (14.7 GiB peak, 69 tok/s short decode, 60 tok/s at 38.6K tokens), FLUX.2 Klein 4B (7.2 s an
+# image), Z-Image Turbo (21 s) and ACE-Step 1.5 Turbo (a 180 s song in 30 s). MiniMax H3 video
+# needs more VRAM than 16 GB.
+[[class]]
+gpu = "amd-gfx1200"
+vram_class = 16
+recipes = ["inkling-2-mini-llamacpp"]
+images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
+music = ["ace-step-1.5-turbo-acestep"]
+
 # On an RTX 5090 Laptop (24 GB VRAM, hybrid display on iGPU leaving ~23.5 GiB free), Inkling 2 Mini
 # UD-Q4_K_XL + BF16 vision + DFlash2 runs fully on GPU at 131K context via CUDA (~23.1 GiB peak VRAM,
 # 97 tok/s short decode, 118 tok/s long decode at 38.6K tokens), alongside CUDA image (FLUX.2 Klein 4B,

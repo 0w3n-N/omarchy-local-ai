@@ -232,6 +232,51 @@ for idx, (ver, minor, simd, per_cu, vram_gb, gtt_gb) in enumerate((
 found_amd = a.amd_gpus(str(kfd), str(amd_drm))
 check("display-only AMD iGPUs (< 8 CUs) are excluded while APUs and discrete cards stay",
       [g["family"] for g in found_amd] == ["amd-gfx1103", "amd-strix-halo", "amd-gfx1100"], str([g["family"] for g in found_amd]))
+amd_card = found_amd[-1]
+check("a discrete AMD card is judged by its own VRAM, classed by vram_class, while APUs keep VRAM plus GTT",
+      (amd_card["unified"], amd_card["memory_gib"], amd_card["max_memory_gib"], amd_card["vram_class"]) == (False, 24.0, 24.0, 24)
+      and amd_card["pdev"] == os.path.basename(os.path.realpath(amd_drm / "renderD131" / "device"))
+      and found_amd[1]["memory_gib"] == 60.5 and "vram_class" not in found_amd[1], str(found_amd))
+check("a discrete AMD card is a discrete GPU and an APU is not",
+      a.discrete_gpu(amd_card) and not a.discrete_gpu(found_amd[1]) and a.gpu_memory_class({"ram_class": 32}, amd_card) == ("vram_class", 24))
+(amd_drm / "renderD131" / "device" / "mem_info_vram_used").write_text(f"{6 * 2**30}\n")
+(amd_drm / "renderD131" / "device" / "mem_info_gtt_used").write_text(f"{3 * 2**30}\n")
+with patch.object(a, "meminfo", return_value={"MemAvailable": 10 * 2**30}):
+  check("free memory on a discrete AMD card is its VRAM less what's used of it, GTT apart", a.free_memory(amd_card) == (10.0, 18.0))
+card_variant = {"peak_ram_gib": 4, "peak_gpu_gib": 12}
+shared_variant = {"peak_ram_gib": 12, "peak_gpu_gib": 12}
+small_ram = {"platform": "x86", "ram_gib": 13.3, "ram_class": 32, "gpus": [amd_card]}
+check("a variant needing less RAM than GPU memory is sized for a discrete card, and only a discrete GPU takes it",
+      a.fits(card_variant, small_ram, amd_card) == (True, "")
+      and a.fits(card_variant, {"platform": "x86", "ram_gib": 64, "ram_class": 64, "gpus": [found_amd[1]]}, found_amd[1])[1].startswith("sized for a discrete GPU"))
+both = {"kind": "image", "variant": [shared_variant, card_variant]}
+apu_profile = {"platform": "x86", "ram_gib": 64, "ram_class": 64, "gpus": [found_amd[1]]}
+big_card = {"platform": "x86", "ram_gib": 64, "ram_class": 64, "gpus": [amd_card]}
+check("a discrete card picks the variant sized for its VRAM, an APU the one sized for shared memory, and a card short of RAM still fits",
+      a.pick_variant(both, big_card, amd_card)[0] is card_variant
+      and a.pick_variant(both, apu_profile, found_amd[1])[0] is shared_variant
+      and a.pick_variant(both, small_ram, amd_card)[0] is card_variant)
+text_both = {"variant": [{"ctx": 131072, "peak_ram_gib": 22, "peak_gpu_gib": 21}, {"ctx": 65536, "peak_ram_gib": 4, "peak_gpu_gib": 15}]}
+card_16 = dict(amd_card, family="amd-gfx1200", vram_gib=15.92, memory_gib=15.92, max_memory_gib=15.92, vram_class=16)
+check("a longer context that outgrows a card's VRAM gives way to the shorter one sized for it",
+      a.pick_variant(text_both, dict(big_card, gpus=[card_16]), card_16)[0]["ctx"] == 65536
+      and a.pick_variant(text_both, big_card, amd_card)[0]["ctx"] == 131072
+      and a.pick_variant(text_both, apu_profile, found_amd[1])[0]["ctx"] == 131072)
+
+amd_cg = Path(os.environ["HOME"]) / "amd-cg"
+amd_proc = Path(os.environ["HOME"]) / "amd-proc"
+(amd_cg / "unit").mkdir(parents=True)
+(amd_cg / "unit" / "cgroup.procs").write_text("4242\n4243\n")
+for pid, fds in (("4242", {"3": ("7", amd_card["pdev"], "4194304 KiB"), "4": ("7", amd_card["pdev"], "4194304 KiB")}),
+                 ("4243", {"5": ("9", amd_card["pdev"], "1024 MiB"), "6": ("11", "0000:00:02.0", "2048 MiB")})):
+  (amd_proc / pid / "fdinfo").mkdir(parents=True)
+  for fd, (client, pdev, vram) in fds.items():
+    (amd_proc / pid / "fdinfo" / fd).write_text(f"drm-driver:\tamdgpu\ndrm-pdev:\t{pdev}\ndrm-client-id:\t{client}\ndrm-memory-vram:\t{vram}\n")
+check("discrete AMD VRAM held by a cgroup counts each GPU client once, on that card only",
+      a.amd_held_vram_bytes("/unit", amd_card["pdev"], str(amd_cg), str(amd_proc)) == 5 * 2**30)
+with patch.object(a, "amd_held_vram_bytes", return_value=3 * 2**30) as amd_vram, patch.object(a, "held_vram_bytes", side_effect=AssertionError("AMD VRAM isn't NVIDIA's")):
+  check("the VRAM a model holds on a discrete AMD card comes from fdinfo, by the card's PCI address",
+        a.gpu_held_vram_bytes("/unit", amd_card) == 3 * 2**30 and amd_vram.call_args.args == ("/unit", amd_card["pdev"]))
 
 # Discrete NVIDIA GPUs on x86: detected via nvidia-smi, classed by vram_class, and outrank iGPUs.
 smi_rows = [
