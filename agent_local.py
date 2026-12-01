@@ -4171,8 +4171,11 @@ def add_clip_lengths(record, catalog, profile, pending=None):
       room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
     elif gpu.get("vendor") == "nvidia":
       _, gpu_free = free_memory(gpu)
-      managed_used = sum(((manifest_of(mid) or {}).get("observed") or {}).get("gpu_used_gib") or 0
-                         for mid, (other_card, _, _) in holding.items() if other_card == card)
+      managed_used = sum(
+        gib(held_vram_bytes(cg))
+        for mid, (other_card, _, _) in holding.items()
+        if other_card == card and (cg := unit_props(mid, "ControlGroup").get("ControlGroup"))
+      )
       overhead = max(0.0, gpu["memory_gib"] - gpu_free - managed_used)
       room = max(0.0, room - overhead)
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
