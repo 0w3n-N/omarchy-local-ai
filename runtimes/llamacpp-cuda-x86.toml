@@ -7,9 +7,9 @@
 # The key comes from LLAMA_API_KEY and covers every route but /health, which says only whether
 # the model has loaded. --offline keeps the server from fetching anything of its own accord.
 # The driver's libcuda arrives through CDI; the image carries only cudart and cuBLAS.
-image = "ghcr.io/omacom/omarchy-local-ai/llamacpp-cuda-x86@sha256:1d5154855ef29204a5884f2805f3f18d33715d6454ba4c6d7244f868410c7bd7"
+image = "ghcr.io/omacom/omarchy-local-ai/llamacpp-cuda-x86@sha256:ad3702c846310c96b7b06e86dbb781c0df26f9a7ee56da3b1bdbe22318a526aa"
 tier = "third-party"
-review = "reviews/llamacpp-cuda-x86-1d5154855ef2.toml"
+review = "reviews/llamacpp-cuda-x86-ad3702c84631.toml"
 port = 8080
 command = ["llama-server", "--host", "0.0.0.0", "--port", "8080", "--offline", "--no-webui"]
 # Healthy once the model has loaded: /health answers 503 until then.
