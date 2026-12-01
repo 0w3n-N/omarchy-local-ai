@@ -29,6 +29,10 @@ measured = "measurements/flux2-klein-4b-sdcpp-strix-point.toml"
 gpu = "amd-gfx1200"
 measured = "measurements/flux2-klein-4b-sdcpp-rx9060xt.toml"
 
+[[hardware]]
+gpu = "intel-arc-b580"
+measured = "measurements/flux2-klein-4b-sdcpp-arc-b580.toml"
+
 [[artifacts]]
 repo = "leejet/FLUX.2-klein-4B-GGUF"
 revision = "3b1f5a9dc3abb32238b053aeb3d823c30afdacbd"
@@ -56,7 +60,7 @@ peak_ram_gib = 12
 peak_gpu_gib = 12
 
 # On a discrete card the weights sit in its VRAM, not RAM: 8.1 GiB of VRAM at its peak on an RX 9060 XT,
-# 7.2 s an image.
+# 7.2 s an image (8.4 GiB and 9.2 s on an Arc B580).
 [[variant]]
 peak_ram_gib = 4
 peak_gpu_gib = 10

@@ -111,6 +111,16 @@ recipes = ["inkling-2-mini-llamacpp"]
 images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
 music = ["ace-step-1.5-turbo-acestep"]
 
+# On an Arc B580 (12 GB VRAM), image and music models sit in the card's own VRAM through the same
+# Vulkan images: FLUX.2 Klein 4B (8.4 GiB, 9.2 s an image), Z-Image Turbo (9.9 GiB, 27.5 s) and
+# ACE-Step 1.5 Turbo (6.7 GiB, a 180 s song in 35 s). No text model fits 12 GB yet: Inkling 2 Mini's
+# smallest build needs 15 GiB at 64K context.
+[[class]]
+gpu = "intel-arc-b580"
+vram_class = 12
+images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
+music = ["ace-step-1.5-turbo-acestep"]
+
 # On an RTX 5090 Laptop (24 GB VRAM, hybrid display on iGPU leaving ~23.5 GiB free), Inkling 2 Mini
 # UD-Q4_K_XL + BF16 vision + DFlash2 runs fully on GPU at 131K context via CUDA (~23.1 GiB peak VRAM,
 # 97 tok/s short decode, 118 tok/s long decode at 38.6K tokens), alongside CUDA image (FLUX.2 Klein 4B,
