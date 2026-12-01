@@ -19,6 +19,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
@@ -1498,6 +1499,73 @@ with tempfile.TemporaryDirectory() as fake_overlay:
   check("ensure_image saw intermediate TMPDIR byte progress before PTY done", any(512 <= s[0] < 1024 for s in seen_snapshots) or any(s[3] and s[3] < s[4] for s in seen_snapshots), repr(seen_snapshots))
   check("ensure_image clears its temp dir after pulling", not list(Path(a.data_dir(), "staging").glob("podman-pull-*")))
   a.clear_installing("puller")
+
+# ensure_image terminates podman and cleans its temp dir when cancelled mid-pull.
+with tempfile.TemporaryDirectory() as fake_overlay:
+  a.begin_installing("puller-cancel", {"name": "Puller Cancel"})
+  cancel_ev = threading.Event()
+  def slow_popen(argv, **kwargs):
+    return real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+  threading.Timer(0.15, cancel_ev.set).start()
+  cancelled_ok = False
+  with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=1)), \
+       patch.object(a, "_podman_overlay_dir", return_value=fake_overlay), \
+       patch.object(a.subprocess, "Popen", side_effect=slow_popen):
+    try:
+      a.ensure_image("ghcr.io/example/img@sha256:" + "e" * 64, a.Progress(rid="puller-cancel"), expected_layers={"aaaaaaaaaaaa": 512}, rid="puller-cancel", cancel=cancel_ev)
+    except a._Cancelled:
+      cancelled_ok = True
+  check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "")
+  a.clear_installing("puller-cancel")
+
+# _use_setup pulls the runtime image in parallel with missing weight downloads, and cancels the sibling on failure.
+missing_file = [{"repo": "org/m", "revision": "a" * 40, "path": "model.gguf", "dest": "model.gguf", "size": 1024, "sha256": "c" * 64, "license": "mit"}]
+barrier = threading.Barrier(2, timeout=3)
+def par_materialize(rid_, files_, roles_, seed_, prog_, cancel=None):
+  barrier.wait()
+  return "a" * 16
+def par_ensure_image(img_, prog_, expected_layers=None, rid=None, cancel=None):
+  barrier.wait()
+a.clear_installing(rid)
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=par_materialize), patch.object(a, "ensure_image", side_effect=par_ensure_image), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "unit_active", return_value=False), patch.object(a, "check_headroom", side_effect=a.LocalError(a.NOT_ENOUGH_MEMORY)), patch.object(a, "write_unit_files"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"), patch.object(a, "prune_filesets"):
+  check("_use_setup runs weight downloads and runtime image pull concurrently", a.cmd_use([rid]) == 0)
+a.clear_installing(rid)
+
+# If weights fail during a parallel setup, the runtime image pull is cancelled and the weights error surfaces.
+img_saw_cancel = threading.Event()
+def fail_weights(rid_, files_, roles_, seed_, prog_, cancel=None):
+  raise a.LocalError("HF exploded")
+def wait_cancel_img(img_, prog_, expected_layers=None, rid=None, cancel=None):
+  if cancel and cancel.wait(3):
+    img_saw_cancel.set()
+    raise a._Cancelled()
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=fail_weights), patch.object(a, "ensure_image", side_effect=wait_cancel_img), patch.object(a, "write_status"):
+  raises("parallel setup surfaces weights error when weights fail", lambda: a.cmd_use([rid]), "HF exploded")
+check("parallel setup cancels image pull when weights fail", img_saw_cancel.is_set())
+a.clear_installing(rid)
+
+# If the image pull fails during a parallel setup, weights are cancelled and the pull error surfaces.
+weights_saw_cancel = threading.Event()
+def wait_cancel_weights(rid_, files_, roles_, seed_, prog_, cancel=None):
+  if cancel and cancel.wait(3):
+    weights_saw_cancel.set()
+    raise a._Cancelled()
+  return "a" * 16
+def fail_img(img_, prog_, expected_layers=None, rid=None, cancel=None):
+  raise a.LocalError("GHCR exploded")
+with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=wait_cancel_weights), patch.object(a, "ensure_image", side_effect=fail_img), patch.object(a, "write_status"):
+  raises("parallel setup surfaces image pull error when pull fails", lambda: a.cmd_use([rid]), "GHCR exploded")
+check("parallel setup cancels weight downloads when image pull fails", weights_saw_cancel.is_set())
+a.clear_installing(rid)
+
+# Concurrent update_installing calls preserve distinct fields.
+a.begin_installing("racy", {"name": "Racy"})
+t1 = threading.Thread(target=lambda: [a.update_installing("racy", partials=["a.part"]) for _ in range(25)])
+t2 = threading.Thread(target=lambda: [a.update_installing("racy", pull_tmp="podman-pull-x") for _ in range(25)])
+t1.start(); t2.start(); t1.join(); t2.join()
+racy = a.load_installing("racy")
+check("concurrent update_installing preserves distinct fields", racy.get("partials") == ["a.part"] and racy.get("pull_tmp") == "podman-pull-x", repr(racy))
+a.clear_installing("racy")
 
 # A new attempt replaces a failed setup's record rather than inheriting it.
 a.begin_installing("retried", {"name": "Retried"})

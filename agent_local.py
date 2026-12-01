@@ -1730,6 +1730,10 @@ def verify_file(path, record):
   return digest.hexdigest() == expected
 
 
+class _Cancelled(Exception):
+  """Internal signal used to stop a sibling download or image pull when the other fails."""
+
+
 class Progress:
   """Bytes a setup fetches: printed every few seconds and, with a recipe id,
   published to the local models panel through the setup's installing record."""
@@ -1793,37 +1797,44 @@ class Progress:
         self.extract = (extract_done, extract_total)
     self.publish()
 
+  def _snapshot_locked(self, now):
+    downloaded = self.done + self.image[0]
+    done = downloaded + self.extract[0]
+    total = self.total + self.image[1] + self.extract[1]
+    self.samples.append((now, downloaded))
+    while len(self.samples) > 2 and now - self.samples[1][0] > PROGRESS_WINDOW_SECONDS:
+      self.samples.pop(0)
+    first_time, first_done = self.samples[0]
+    rate = (downloaded - first_done) / (now - first_time) if now - first_time > 0.2 else 0
+    return done, total, rate
+
   def snapshot(self):
     with self.lock:
-      downloaded = self.done + self.image[0]
-      done = downloaded + self.extract[0]
-      total = self.total + self.image[1] + self.extract[1]
-      now = time.time()
-      self.samples.append((now, downloaded))
-      while len(self.samples) > 2 and now - self.samples[1][0] > PROGRESS_WINDOW_SECONDS:
-        self.samples.pop(0)
-      first_time, first_done = self.samples[0]
-      rate = (downloaded - first_done) / (now - first_time) if now - first_time > 0.2 else 0
-      return done, total, rate
+      return self._snapshot_locked(time.time())
 
   def publish(self, force=False):
     if not self.rid:
       return
-    now = time.time()
-    if not force and now - self.published < PROGRESS_PUBLISH_SECONDS:
-      return
-    self.published = now
-    done, total, rate = self.snapshot()
+    with self.lock:
+      now = time.time()
+      if not force and now - self.published < PROGRESS_PUBLISH_SECONDS:
+        return
+      self.published = now
+      done, total, rate = self._snapshot_locked(now)
     update_installing(self.rid, phase="downloading", done_bytes=int(done), total_bytes=int(total), rate_bytes_s=int(rate))
 
 
-def download(record, progress):
+def download(record, progress, cancel=None):
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
   part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
   if os.path.exists(part) and os.path.getsize(part) <= record["size"]:
     progress.resumed(os.path.getsize(part))
   for attempt in range(5):
+    if cancel and cancel.is_set():
+      raise _Cancelled()
     offset = os.path.getsize(part) if os.path.exists(part) else 0
     if offset > record["size"]:
       os.unlink(part)
@@ -1845,13 +1856,26 @@ def download(record, progress):
           mode = "ab" if offset else "wb"
         with open(part, mode) as handle:
           while chunk := response.read(2 * 2**20):
+            if cancel and cancel.is_set():
+              raise _Cancelled()
             handle.write(chunk)
             progress.add(len(chunk))
       break
+    except _Cancelled:
+      raise
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+      if cancel and cancel.is_set():
+        raise _Cancelled()
       if attempt == 4:
         raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {error}")
-      time.sleep(3 * (attempt + 1))
+      delay = 3 * (attempt + 1)
+      if cancel:
+        if cancel.wait(delay):
+          raise _Cancelled()
+      else:
+        time.sleep(delay)
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if not verify_file(part, record):
     os.unlink(part)
     raise LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
@@ -1953,7 +1977,7 @@ def prune_filesets(rid, keep):
       pass
 
 
-def materialize(rid, files, roles, seed_dir=None, progress=None):
+def materialize(rid, files, roles, seed_dir=None, progress=None, cancel=None):
   """Fetch a run's files and link them into their own file-set directory.
   Returns the file set id the unit mounts."""
   validate_files(files, roles)
@@ -1970,9 +1994,36 @@ def materialize(rid, files, roles, seed_dir=None, progress=None):
     say(f"Downloading {len(missing)} file(s), {gib(need):.1f} GiB, from Hugging Face")
     progress = progress or Progress()
     progress.grow(need)
+    sibling_failed = threading.Event()
+    class _CombinedCancel:
+      def is_set(self):
+        return sibling_failed.is_set() or (cancel is not None and cancel.is_set())
+      def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+          remaining = deadline - time.monotonic()
+          if remaining <= 0:
+            return False
+          sibling_failed.wait(min(remaining, 0.25))
+        return True
+    worker_cancel = _CombinedCancel() if cancel is not None else sibling_failed
+    first_error = None
+    cancelled_externally = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-      for future in [pool.submit(download, record, progress) for record in missing]:
-        future.result()
+      futures = [pool.submit(download, record, progress, worker_cancel) for record in missing]
+      for future in concurrent.futures.as_completed(futures):
+        try:
+          future.result()
+        except _Cancelled:
+          cancelled_externally = True
+        except BaseException as error:
+          if first_error is None:
+            first_error = error
+          sibling_failed.set()
+    if first_error is not None:
+      raise first_error
+    if cancelled_externally or (cancel and cancel.is_set()):
+      raise _Cancelled()
   fileset = fileset_id(files)
   target = fileset_dir(rid, fileset)
   if os.path.isdir(target):
@@ -2418,7 +2469,9 @@ def _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compr
   return min(0.98, 0.5 * layer_frac + 0.5 * write_frac)
 
 
-def ensure_image(image, progress=None, expected_layers=None, rid=None):
+def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=None):
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if subprocess.run(["podman", "image", "exists", image]).returncode == 0:
     if progress:
       progress.pulled(0, 0, extract_done=0, extract_total=0)
@@ -2461,6 +2514,8 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None):
     eof = False
     try:
       while not eof:
+        if cancel and cancel.is_set():
+          break
         ready, _, _ = select.select([master], [], [], 0.25)
         if ready:
           try:
@@ -2517,14 +2572,22 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None):
           if now - shown >= 5:
             shown = now
             if best_blob_got < pty_total * 0.995:
-              say(f"  {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
+              say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
             else:
-              say(f"  unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
+              say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
     finally:
       os.close(master)
+      if cancel and cancel.is_set() and process.poll() is None:
+        process.terminate()
+        try:
+          process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+          process.kill()
       rc = process.wait()
       if rid:
         update_installing(rid, pull_tmp="")
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if rc != 0:
     raise LocalError(f"Can't pull {image}" + ("\n" + "\n".join(lines[-5:]) if lines else ""))
   total = sum(value[1] for value in layers.values())
@@ -2532,7 +2595,7 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None):
     extract_total = int(total * IMAGE_EXTRACT_WEIGHT)
     progress.pulled(total, total, skipped=skipped_bytes, extract_done=extract_total, extract_total=extract_total)
     progress.publish(force=True)
-  say(f"  {gib(total):6.1f} / {gib(total):.1f} GiB  in {time.time() - started:.0f}s")
+  say(f"  image {gib(total):6.1f} / {gib(total):.1f} GiB  in {time.time() - started:.0f}s")
 
 
 def preflight(runtime, gpu):
@@ -4065,15 +4128,45 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
   # A first setup's download shows on its own row, an update's on the model's (update_progress).
   progress = Progress(rid=rid)
   image_plan = None
-  if any(not os.path.isfile(blob_path(record)) for record in files):
+  has_missing = any(not os.path.isfile(blob_path(record)) for record in files)
+  if has_missing:
     image_plan = expected_image_layers(runtime["image"])
     if image_plan:
       progress.expect_image(sum(image_plan.values()))
-  fileset = materialize(rid, files, roles, args.seed, progress)
-  if fresh:
-    # Until the manifest exists, removal knows the image from the record.
-    update_installing(rid, image=runtime["image"])
-  ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid)
+  if has_missing and image_plan:
+    if fresh:
+      # Until the manifest exists, removal knows the image from the record.
+      update_installing(rid, image=runtime["image"])
+    stop_image = threading.Event()
+    stop_weights = threading.Event()
+    def _pull_image():
+      try:
+        ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid, cancel=stop_image)
+      except BaseException:
+        stop_weights.set()
+        raise
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as image_pool:
+      image_future = image_pool.submit(_pull_image)
+      try:
+        fileset = materialize(rid, files, roles, args.seed, progress, cancel=stop_weights)
+      except _Cancelled:
+        # The image pull failed and cancelled the weights download; surface the pull's error.
+        image_future.result()
+        raise
+      except BaseException:
+        stop_image.set()
+        try:
+          image_future.result()
+        except BaseException:
+          pass
+        raise
+      image_future.result()
+  else:
+    fileset = materialize(rid, files, roles, args.seed, progress)
+    if fresh:
+      # Until the manifest exists, removal knows the image from the record.
+      update_installing(rid, image=runtime["image"])
+    ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid)
   key = ensure_key()
   if runtime.get("pair"):
     if not profile.get("pair"):
@@ -5153,6 +5246,9 @@ def installing_models():
   return [name[:-5] for name in names if name.endswith(".json") and ID_RE.match(name[:-5])]
 
 
+_INSTALLING_LOCK = threading.Lock()
+
+
 def begin_installing(rid, recipe, load_seconds=None):
   """`load_seconds` is how long the catalog measured its start: the panel gives the
   download and the load that follows their shares of one bar from it."""
@@ -5161,18 +5257,20 @@ def begin_installing(rid, recipe, load_seconds=None):
             **({"vocals": bool(recipe.get("vocals", True))} if kind == "music" else {}),
             "phase": "waiting", "done_bytes": 0, "total_bytes": 0, "rate_bytes_s": 0,
             "since_ms": int(time.time() * 1000), "error": "", "expected_load_seconds": load_seconds}
-  write_atomic(installing_path(rid), json.dumps(record) + "\n")
-  publish_installing(rid, record)
+  with _INSTALLING_LOCK:
+    write_atomic(installing_path(rid), json.dumps(record) + "\n")
+    publish_installing(rid, record)
   return record
 
 
 def update_installing(rid, **fields):
-  record = load_installing(rid)
-  if record is None:
-    return
-  record.update(fields)
-  write_atomic(installing_path(rid), json.dumps(record) + "\n")
-  publish_installing(rid, record)
+  with _INSTALLING_LOCK:
+    record = load_installing(rid)
+    if record is None:
+      return
+    record.update(fields)
+    write_atomic(installing_path(rid), json.dumps(record) + "\n")
+    publish_installing(rid, record)
 
 
 def owns_installing(rid):
@@ -5191,8 +5289,9 @@ def fail_installing(rid, reason):
 
 
 def clear_installing(rid):
-  if os.path.exists(installing_path(rid)):
-    os.unlink(installing_path(rid))
+  with _INSTALLING_LOCK:
+    if os.path.exists(installing_path(rid)):
+      os.unlink(installing_path(rid))
 
 
 def install_row(rid, record):
