@@ -41,20 +41,19 @@ RUN git init --quiet /opt/inkling2/engine \
 RUN sed -i 's|^uvicorn.run(app, host=args.host, port=args.port, log_level="warning")$|uvicorn.run(app, uds=os.environ["I2_UDS"], log_level="warning")|' \
       /opt/inkling2/engine/server/i2_server.py \
  && grep -qx 'uvicorn.run(app, uds=os.environ\["I2_UDS"\], log_level="warning")' /opt/inkling2/engine/server/i2_server.py
-# Python venv with PyTorch CUDA 13.2, then build the CUDA extension for GB10 (compute capability 12.1).
+# Python venv with hash-pinned PyTorch CUDA 13.2 + build tools, then build the CUDA extension for GB10 (sm_121).
 # Default MAX_JOBS=4 keeps the 16 GB CI build runner within memory.
 ARG MAX_JOBS=4
+COPY requirements-torch.lock /opt/inkling2/requirements-torch.lock
 RUN python3 -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu132 torch==2.15.0+cu132 \
- && /opt/venv/bin/pip install --no-cache-dir setuptools wheel ninja
+ && /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes \
+      --extra-index-url https://download.pytorch.org/whl/cu132 -r /opt/inkling2/requirements-torch.lock
 RUN cd /opt/inkling2/exllamav3 \
  && TORCH_CUDA_ARCH_LIST=12.1 MAX_JOBS=${MAX_JOBS} /opt/venv/bin/python setup.py build_ext --inplace \
  && rm -rf build /opt/inkling2/engine/.git /opt/inkling2/exllamav3/.git
-# exllamav3's runtime deps, the engine's pinned server wheels (by hash), and the extra packages they need.
-COPY requirements-extra.txt /opt/inkling2/requirements-extra.txt
-RUN /opt/venv/bin/pip install --no-cache-dir \
-      numpy tokenizers safetensors pillow pyyaml pydantic jinja2 rich httpx \
-      typing_extensions llguidance anyio h11 click packaging regex requests tqdm filelock psutil \
+# Hash-pinned runtime deps, the engine's pinned server wheels, and the extra packages they need.
+COPY requirements-deps.lock requirements-extra.txt /opt/inkling2/
+RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/requirements-deps.lock \
  && /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/engine/spark/requirements-spark.lock \
  && /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes -r /opt/inkling2/requirements-extra.txt \
  && /opt/venv/bin/pip uninstall -y pytest pytest-xdist execnet iniconfig pluggy pip wheel \

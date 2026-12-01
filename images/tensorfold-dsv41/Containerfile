@@ -41,15 +41,17 @@ RUN apt-get update && \
     cp /tmp/nccl/usr/share/doc/libnccl2/copyright /opt/nccl/NCCL-LICENSE.txt && \
     rm -rf "/tmp/${NCCL_DEB}" /tmp/nccl
 
-# Python dependencies for /opt/omarchy/prepare (make_rope.py uses CPU-only torch; make_token_map.py uses tokenizers).
+# Python dependencies for /opt/omarchy/prepare (make_rope.py uses CPU-only torch + numpy; make_token_map.py uses tokenizers).
 FROM ${DEBIAN} AS pydeps
+COPY requirements.lock /tmp/requirements.lock
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates python3 python3-venv && \
     rm -rf /var/lib/apt/lists/* && \
     python3 -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu && \
-    /opt/venv/bin/pip install --no-cache-dir numpy tokenizers && \
-    rm -rf /opt/venv/lib/python*/site-packages/torch/include \
+    /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes \
+      --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirements.lock && \
+    rm -rf /tmp/requirements.lock \
+           /opt/venv/lib/python*/site-packages/torch/include \
            /opt/venv/lib/python*/site-packages/torch/share \
            /opt/venv/lib/python*/site-packages/torch/test \
            /opt/venv/lib/python*/site-packages/pip* && \
