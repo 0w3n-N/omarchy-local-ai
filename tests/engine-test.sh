@@ -301,6 +301,28 @@ check("best entries require exactly one of ram_class or vram_class, and hardware
 check("a runtime runs on the vendors and classes it lists, and no other",
       a.runtime_supports(dict(runtime, gpus=["intel"]), lunar[0]) and a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), arc[0])
       and not a.runtime_supports(dict(runtime, gpus=["intel-arc-b390"]), lunar[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), arc[0]))
+check("nvidia-discrete matches discrete NVIDIA GPUs without matching unified NVIDIA, AMD or Intel",
+      a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), nv_cards[0])
+      and a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), nv_cards[1])
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), {"vendor": "nvidia", "family": "nvidia-gb10", "unified": True})
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), {"vendor": "nvidia", "family": "nvidia-n1x", "unified": True})
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), dgpu_card)
+      and not a.runtime_supports(dict(runtime, gpus=["nvidia-discrete"]), arc[0]))
+cuda_caps_rt = dict(runtime, gpus=["nvidia-discrete"], compute_caps=["8.6", "8.9", "12.0+"], run={"devices": ["cdi-nvidia"]})
+check("compute_caps gates CUDA runtimes to the architectures their kernels support",
+      a.runtime_supports(cuda_caps_rt, nv_cards[0])
+      and a.runtime_supports(cuda_caps_rt, nv_cards[1])
+      and a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-rtx3090", "unified": False, "compute_cap": "8.6"})
+      and a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-rtx6090", "unified": False, "compute_cap": "12.1"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-quadro-rtx6000", "unified": False, "compute_cap": "7.5"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-a100", "unified": False, "compute_cap": "8.0"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-h100", "unified": False, "compute_cap": "9.0"})
+      and not a.runtime_supports(cuda_caps_rt, {"vendor": "nvidia", "family": "nvidia-unknown", "unified": False}))
+check("validate_runtime checks compute_caps format and requires cdi-nvidia",
+      not a.validate_runtime("cuda-x86", cuda_caps_rt)
+      and any("compute_caps" in e for e in a.validate_runtime("cuda-x86", dict(cuda_caps_rt, compute_caps=[])))
+      and any("compute_caps" in e for e in a.validate_runtime("cuda-x86", dict(cuda_caps_rt, compute_caps=["sm_86"])))
+      and any("compute_caps" in e for e in a.validate_runtime("intel-rt", dict(runtime, gpus=["intel"], compute_caps=["8.6"]))))
 check("a recipe nobody measured on this machine is available when its runtime runs here and it fits",
       a.compatibility(SimpleNamespace(recipes={"model": recipe}, runtimes={"server": dict(runtime, gpus=["intel"])}), "model", profile, arc[0])[0] is not None)
 check("a runtime's gpus must be vendors or GPU classes its devices reach",
