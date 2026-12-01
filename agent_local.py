@@ -2811,6 +2811,76 @@ def reclaim_page_cache(need_gib):
     say(f"Reclaimed {short:.1f} GiB of file cache for the model")
 
 
+def _pick_to_stop(holders, gap):
+  """Pick the smallest single holder that covers gap, else largest holders until gap is met."""
+  eligible = sorted(((rid, size) for rid, size in holders.items() if size > 0), key=lambda item: item[1], reverse=True)
+  if sum(size for _, size in eligible) < gap:
+    return []
+  for rid, size in reversed(eligible):
+    if size >= gap:
+      return [rid]
+  chosen, freed = [], 0.0
+  for rid, size in eligible:
+    chosen.append(rid)
+    freed += size
+    if freed >= gap:
+      break
+  return chosen
+
+
+def make_room(variant, gpu, keep):
+  """Stop running models as needed so `variant` has enough free RAM and GPU memory to start."""
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
+    raise gpu_short_error(variant, gpu)
+  if gpu.get("nodes") == 2:
+    pair_limits(gpu["peer"])
+    peer_headroom(gpu["peer"], variant)
+  available, gpu_free = free_memory(gpu)
+  ram_gap = max(0.0, start_needs_gib(variant) - available)
+  gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
+  if ram_gap <= 0 and gpu_gap <= 0:
+    return False
+  discrete_vram = gpu.get("vendor") == "nvidia" and not gpu.get("unified")
+  gpu_device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+  held = {}
+  for rid in known_models():
+    if rid == keep:
+      continue
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") not in ("active", "activating", "reloading") or not props.get("ControlGroup"):
+      continue
+    cgroup = props["ControlGroup"]
+    if discrete_vram:
+      g = gib(held_vram_bytes(cgroup, device=gpu_device))
+      r = max(0.0, gib(held_bytes(cgroup) - held_vram_bytes(cgroup))) if ram_gap > 0 else 0.0
+    else:
+      r = gib(held_bytes(cgroup))
+      manifest = load_model(rid) or {}
+      g = r if manifest.get("variant", {}).get("peak_gpu_gib", 0) > 0 else 0.0
+    held[rid] = (r, g)
+  single = [(rid, r + g) for rid, (r, g) in held.items() if r >= ram_gap and g >= gpu_gap and (r > 0 or g > 0)]
+  if single:
+    to_stop = [min(single, key=lambda item: item[1])[0]]
+  else:
+    to_stop = []
+    if gpu_gap > 0:
+      to_stop = _pick_to_stop({rid: g for rid, (_, g) in held.items()}, gpu_gap)
+      if not to_stop:
+        return False
+    need_ram = ram_gap - sum(held[rid][0] for rid in to_stop)
+    if need_ram > 0:
+      more = _pick_to_stop({rid: r for rid, (r, _) in held.items() if rid not in to_stop}, need_ram)
+      if not more:
+        return False
+      to_stop += more
+  for rid in to_stop:
+    say(f"Stopping {rid} to make room")
+    stop_unit(rid)
+  if to_stop:
+    evict_idle_weights(keep=[keep])
+  return bool(to_stop)
+
+
 def check_headroom(variant, gpu):
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     raise gpu_short_error(variant, gpu)
@@ -4506,15 +4576,16 @@ def write_status(catalog, profile, transitions=None, pending=None, publish=True)
     return record
 
 
-def _nvidia_compute_vram_bytes(pids):
+def _nvidia_compute_vram_bytes(pids, device=None):
   if not pids:
     return 0
   wanted = set(pids)
+  argv = ["nvidia-smi"]
+  if device is not None:
+    argv += ["-i", str(device)]
+  argv += ["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"]
   try:
-    result = subprocess.run(
-      ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
-      capture_output=True, text=True, timeout=10,
-    )
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
   except (OSError, subprocess.SubprocessError):
     return 0
   if result.returncode != 0:
@@ -4563,14 +4634,14 @@ def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
   return held + sum(clients.values()) + _nvidia_compute_vram_bytes(pids)
 
 
-def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup"):
+def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
   """Discrete NVIDIA VRAM held by the processes of one cgroup."""
   base = os.path.join(cgroup_root, cgroup.lstrip("/"))
   pids = []
   for folder, _, files in os.walk(base):
     if "cgroup.procs" in files:
       pids += [pid for pid in _read(os.path.join(folder, "cgroup.procs")).split() if pid.isdigit()]
-  return _nvidia_compute_vram_bytes(pids)
+  return _nvidia_compute_vram_bytes(pids, device=device)
 
 
 def cmd_memory(argv):
@@ -4591,7 +4662,8 @@ def cmd_memory(argv):
       except LocalError:
         gpu = {}
       if gpu.get("vendor") == "nvidia" and not gpu.get("unified"):
-        held[rid] = round(gib(held_vram_bytes(props["ControlGroup"])), 1)
+        device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+        held[rid] = round(gib(held_vram_bytes(props["ControlGroup"], device=device)), 1)
       else:
         held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
   if args.json:
@@ -4838,6 +4910,7 @@ def cmd_hold(argv):
 def cmd_start(argv):
   parser = argparse.ArgumentParser(prog="omarchy models start")
   parser.add_argument("recipe", nargs="?", help="the model to start (default: the last one started)")
+  parser.add_argument("--make-room", action="store_true", help="stop running models if needed to free memory")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
@@ -4862,6 +4935,8 @@ def _start(args, catalog, profile):
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
   try:
+    if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, keep=rid):
+      write_status(catalog, profile, {rid: "activating"})
     before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
   except LocalError as error:
     record_error(rid, error.short)
