@@ -1805,6 +1805,10 @@ def download(record, progress):
           while chunk := response.read(2 * 2**20):
             handle.write(chunk)
             progress.add(len(chunk))
+      # http.client ends a body the server cut short as it ends a whole one, so a short file is
+      # a dropped connection: resume it rather than fail its hash and discard what arrived.
+      if os.path.getsize(part) < record["size"]:
+        raise ConnectionError("the connection closed before the file was complete")
       break
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
       if attempt == 4:
