@@ -1540,7 +1540,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       (variant.get("ctx") or 0) if variant else 0,
       variant_memory_gib(variant) or 0,
     )
-    discrete_vram = bool(variant and own is not None and not own.get("unified") and variant["peak_gpu_gib"] > 0)
+    discrete_vram = bool(variant and own is not None and own.get("vendor") == "nvidia" and not own.get("unified") and variant["peak_gpu_gib"] > 0)
     rows.append({
       "id": rid,
       "kind": kind,
@@ -4420,7 +4420,7 @@ def status_record(catalog, profile):
   vram_fields = {}
   try:
     primary_gpu = choose_gpu(profile)
-    if not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
+    if primary_gpu.get("vendor") == "nvidia" and not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
       _, vram_free = free_memory(primary_gpu)
       vram_fields = {
         "vram_total_gib": round(primary_gpu["memory_gib"], 1),
