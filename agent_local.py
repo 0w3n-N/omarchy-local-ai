@@ -1540,6 +1540,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       (variant.get("ctx") or 0) if variant else 0,
       variant_memory_gib(variant) or 0,
     )
+    discrete_vram = bool(variant and own is not None and own.get("vendor") == "nvidia" and not own.get("unified") and variant["peak_gpu_gib"] > 0)
     rows.append({
       "id": rid,
       "kind": kind,
@@ -1563,6 +1564,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       # host RAM needed, context and speed at a long prompt on this chip.
       "memory_gib": variant_memory_gib(variant),
       "ram_gib": variant["peak_ram_gib"] if variant else None,
+      "memory_kind": ("vram" if discrete_vram else "ram") if variant else None,
       # What its setup downloads, when the recipe says.
       "download_gib": recipe.get("download_gib"),
       "context": variant.get("ctx") if variant else None,
@@ -3002,6 +3004,15 @@ def memory_used_gib(manifest):
   return ram
 
 
+def gpu_used_gib(manifest):
+  """The VRAM a running model holds on a discrete GPU. A media model's server maps
+  weights at start and loads them on demand, so its measured GPU peak stands in."""
+  observed = manifest.get("observed") or {}
+  if manifest_kind(manifest) != "text":
+    return (manifest.get("variant") or {}).get("peak_gpu_gib", observed.get("gpu_used_gib"))
+  return observed.get("gpu_used_gib")
+
+
 def ram_used_gib(manifest, before, after, peer_before, peer_after):
   """What a start took, on every machine the model runs on: a pair's figure is both ranks'.
   A peer that didn't answer counts as holding what this rank holds."""
@@ -4158,6 +4169,15 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
       room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+    elif gpu.get("vendor") == "nvidia":
+      _, gpu_free = free_memory(gpu)
+      managed_used = sum(
+        gib(held_vram_bytes(cg))
+        for mid, (other_card, _, _) in holding.items()
+        if other_card == card and (cg := unit_props(mid, "ControlGroup").get("ControlGroup"))
+      )
+      overhead = max(0.0, gpu["memory_gib"] - gpu_free - managed_used)
+      room = max(0.0, room - overhead)
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
@@ -4175,7 +4195,12 @@ def model_record(rid, manifest, profile):
   vendor = recipe.get("vendor", "")
   observed = manifest.get("observed") or {}
   if observed:
-    observed = {**observed, "ram_used_gib": memory_used_gib(manifest)}
+    gpu_used = gpu_used_gib(manifest)
+    observed = {
+      **observed,
+      "ram_used_gib": memory_used_gib(manifest),
+      **({"gpu_used_gib": gpu_used} if gpu_used is not None else {}),
+    }
   fits, fit_reason = (True, "") if unit in ("active", "activating", "deactivating", "removing") else start_fit(manifest, profile)
   error = _read(error_path(rid))
   # A memory refusal isn't a failure to show: play is greyed out with its
@@ -4184,6 +4209,11 @@ def model_record(rid, manifest, profile):
     error = ""
   if not error and unit == "failed":
     error = "Stopped unexpectedly"
+  try:
+    model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+  except LocalError:
+    model_gpu = {}
+  memory_kind = "vram" if (model_gpu.get("vendor") == "nvidia" and not model_gpu.get("unified") and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -4195,6 +4225,7 @@ def model_record(rid, manifest, profile):
     "recipe": rid,
     # text, image, video or music: rows without it are text models.
     "kind": recipe_kind(recipe),
+    "memory_kind": memory_kind,
     # An image model that edits by instruction.
     "edit": bool(recipe.get("edit")),
     **({"vocals": bool(recipe.get("vocals", True))} if recipe_kind(recipe) == "music" else {}),
@@ -4401,12 +4432,26 @@ def status_record(catalog, profile):
       if recipe_kind(cat) == "music" and "vocals" in cat:
         row["vocals"] = bool(cat["vocals"])
       models[rid] = row
+  vram_fields = {}
+  try:
+    primary_gpu = choose_gpu(profile)
+    if primary_gpu.get("vendor") == "nvidia" and not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
+      _, vram_free = free_memory(primary_gpu)
+      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index")
+      vram_fields = {
+        "vram_total_gib": round(primary_gpu["memory_gib"], 1),
+        "vram_free_gib": round(vram_free, 1),
+        **({"vram_device": str(vram_device)} if vram_device is not None else {}),
+      }
+  except LocalError:
+    pass
   record = {
     "models": models,
     # Why sharing on the tailnet isn't working, for the panel to show.
     "share_error": _read(share_error_path()),
     "last": last_model_id(),
     "ram_total_gib": round(gib(meminfo().get("MemTotal", 0)), 1),
+    **vram_fields,
     "best": None,
     # A Spark on the cable: none, available (not set up yet: address, host) or linked (host).
     "link": {"state": "linked", "host": profile["pair"]["host"]} if profile.get("pair") else link_state(),
@@ -4518,17 +4563,37 @@ def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
   return held + sum(clients.values()) + _nvidia_compute_vram_bytes(pids)
 
 
+def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup"):
+  """Discrete NVIDIA VRAM held by the processes of one cgroup."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  pids = []
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" in files:
+      pids += [pid for pid in _read(os.path.join(folder, "cgroup.procs")).split() if pid.isdigit()]
+  return _nvidia_compute_vram_bytes(pids)
+
+
 def cmd_memory(argv):
   """What each running model holds now, in GiB, for the panel's memory bar: observed.ram_used_gib
-  is what it took to load, and an idle model may since have let much of that go."""
+  is what it took to load, and an idle model may since have let much of that go. On a discrete
+  NVIDIA GPU, reports VRAM held so the figure matches the card's VRAM pool."""
   parser = argparse.ArgumentParser(prog="omarchy models memory")
   parser.add_argument("--json", action="store_true")
   args = parser.parse_args(argv)
+  profile = machine_profile()
   held = {}
   for rid in known_models():
     props = unit_props(rid, "ActiveState", "ControlGroup")
     if props.get("ActiveState") in ("active", "activating", "reloading") and props.get("ControlGroup"):
-      held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
+      manifest = load_model(rid) or {}
+      try:
+        gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+      except LocalError:
+        gpu = {}
+      if gpu.get("vendor") == "nvidia" and not gpu.get("unified"):
+        held[rid] = round(gib(held_vram_bytes(props["ControlGroup"])), 1)
+      else:
+        held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
   if args.json:
     print(json.dumps(held))
   else:

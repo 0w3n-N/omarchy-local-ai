@@ -278,6 +278,33 @@ nv_cg = Path(os.environ["HOME"]) / "nv-cg"
 with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="424242, 4096\n999999, 8192\n")):
   check("held_bytes includes discrete NVIDIA VRAM held by processes in the cgroup",
         a.held_bytes("/unit", str(nv_cg), str(nv_cg / "no-proc")) == 5 * 2**30)
+  check("held_vram_bytes reports only discrete NVIDIA VRAM held by processes in the cgroup",
+        a.held_vram_bytes("/unit", str(nv_cg)) == 4 * 2**30)
+
+# Discrete GPU list and status records report VRAM rather than host RAM.
+dgpu_profile = {"platform": "x86", "ram_gib": 128.0, "ram_class": 128, "gpus": [nv_cards[1]]}
+dgpu_cat = SimpleNamespace(
+  root=str(shared),
+  recipes={"music-dgpu": {
+    "name": "Music", "kind": "music", "runtime": "cuda-x86",
+    "hardware": [{"gpu": "nvidia-rtx4090", "measured": "gb10.toml"}],
+    "artifacts": [artifact], "variant": [{"peak_ram_gib": 4, "peak_gpu_gib": 8}],
+  }},
+  runtimes={"cuda-x86": dict(runtime, gpus=["nvidia-discrete"], compute_caps=["8.6", "8.9", "12.0+"], run={"devices": ["cdi-nvidia"]})},
+  best={"class": [{"gpu": "nvidia-rtx4090", "vram_class": 24, "music": ["music-dgpu"]}]},
+)
+dgpu_rows = a.recipe_listing(dgpu_cat, dgpu_profile)
+check("recipe_listing reports peak_gpu_gib and memory_kind=vram on a discrete GPU",
+      len(dgpu_rows) == 1 and dgpu_rows[0]["memory_gib"] == 8 and dgpu_rows[0]["memory_kind"] == "vram", str(dgpu_rows))
+with patch.object(a, "_nvidia_smi", return_value=["16384"]), patch.object(a, "meminfo", return_value={"MemTotal": 128 * 2**30, "MemAvailable": 100 * 2**30}):
+  dgpu_status = a.status_record(dgpu_cat, dgpu_profile)
+check("status_record reports vram_total_gib, vram_free_gib and vram_device on a discrete NVIDIA GPU",
+      dgpu_status.get("vram_total_gib") == 24.0
+      and dgpu_status.get("vram_free_gib") == 16.0
+      and dgpu_status.get("vram_device") == "GPU-2222", str(dgpu_status))
+check("gpu_used_gib uses peak_gpu_gib for media models and observed gpu_used_gib for text models",
+      a.gpu_used_gib({"recipe": {"kind": "music"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 8}, "observed": {"gpu_used_gib": 0.2}}) == 8
+      and a.gpu_used_gib({"recipe": {"kind": "text"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3}, "observed": {"gpu_used_gib": 22.9}}) == 22.9)
 
 cdi_rt = {"run": {"devices": ["cdi-nvidia"]}}
 check("device_lines binds the selected discrete NVIDIA card by UUID and keeps all for unified NVIDIA",
