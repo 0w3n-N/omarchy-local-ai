@@ -2,13 +2,13 @@
 # at dc2ca8a1) and MiaAI-Lab's 49 patches for it (v3: DFlash2 block-diffusion drafter with 64K hot vocabulary and
 # exact Block Verification, FP8 KV, attention projections and tensor-core attention, FlashAttention-2 prompt attention,
 # FP4/MXFP8 prefill tensor cores and Prompt MoE V3 tiles, 12-bit bf16x target head, vision, structured output and
-# Inkling's reply parser), built on NVIDIA's PyTorch container by images/tensorfold-inkling2 and published by its
+# Inkling's reply parser), unpacked onto debian:trixie-slim by images/tensorfold-inkling2 and published by its
 # workflow. Configured by `tensorfold-native serve` arguments, with the model directory bare and the key in
 # TENSORFOLD_API_KEY. The image sets MiaAI-Lab's serving environment: a 9 GiB reserve, FP8 attention projections and
 # tensor cores, and tensor-core prefill.
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-inkling2@sha256:002c05a63a375a77128b217787d9291dc5883c069c324f107e6613eb109e83d8"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-inkling2@sha256:71fa6d2bf18751feef7077c6b6f424b9a41729c70ab875326e2ff32259c58282"
 tier = "third-party"
-review = "reviews/tensorfold-inkling2-002c05a63a37.toml"
+review = "reviews/tensorfold-inkling2-71fa6d2bf187.toml"
 port = 8888
 command = ["tensorfold-native", "serve", "--host", "0.0.0.0", "--port", "8888", "--no-update-check"]
 health = { probe = ["curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8888/health"] }
