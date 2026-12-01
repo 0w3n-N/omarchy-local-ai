@@ -1961,6 +1961,33 @@ check("an image model's memory is its peak, not what its start took",
       a.memory_used_gib(dict(picture_manifest, observed={"load_seconds": 4, "ram_used_gib": -1.2})) == picture_variant["peak_ram_gib"])
 check("a text model's memory is what its start took",
       a.memory_used_gib({"recipe": recipe, "variant": {"peak_ram_gib": 40}, "observed": {"ram_used_gib": 38.2}}) == 38.2)
+discrete_profile = {"platform": "x86", "ram_gib": 125.2, "ram_class": 128, "gpus": [nv_cards[1]]}
+discrete_text_manifest = {"recipe": recipe, "gpu": nv_cards[1]["family"], "profile": discrete_profile,
+                          "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3},
+                          "observed": {"ram_used_gib": 1.9, "gpu_used_gib": 22.9}}
+discrete_img_manifest = {"recipe": picture, "gpu": nv_cards[1]["family"], "profile": discrete_profile,
+                         "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 12},
+                         "observed": {"ram_used_gib": 0.5, "gpu_used_gib": 0.0}}
+check("discrete GPU models report GPU VRAM in memory_used_gib when it exceeds host RAM",
+      a.memory_used_gib(discrete_text_manifest) == 22.9
+      and a.memory_used_gib(discrete_img_manifest) == 12)
+discrete_rt = dict(runtime, gpus=["nvidia-discrete"], run={"devices": ["cdi-nvidia"]})
+discrete_cat = SimpleNamespace(
+  root=str(shared),
+  recipes={
+    "gpu-fit": dict(recipe, runtime="cuda", variant=[{"ctx": 131072, "peak_ram_gib": 4, "peak_gpu_gib": 23.3}],
+                    hardware=[{"gpu": nv_cards[1]["family"], "measured": "gb10.toml"}]),
+    "ram-offload": dict(recipe, name="Offload Model", runtime="cuda", variant=[{"ctx": 65536, "peak_ram_gib": 20, "peak_gpu_gib": 5}],
+                        hardware=[{"gpu": nv_cards[1]["family"], "measured": "gb10.toml"}]),
+  },
+  runtimes={"cuda": discrete_rt},
+  best={"class": [{"gpu": nv_cards[1]["family"], "vram_class": 24, "recipes": ["gpu-fit"]}]},
+)
+discrete_rows = {row["id"]: row for row in a.recipe_listing(discrete_cat, discrete_profile)}
+check("recipe_listing reports VRAM footprint as memory_gib and host RAM as ram_gib on discrete GPUs",
+      discrete_rows["gpu-fit"]["memory_gib"] == 23.3 and discrete_rows["gpu-fit"]["ram_gib"] == 4
+      and discrete_rows["ram-offload"]["memory_gib"] == 20 and discrete_rows["ram-offload"]["ram_gib"] == 20,
+      repr(discrete_rows))
 with patch.object(a, "unit_props", return_value={}), patch.object(a, "free_memory", return_value=(64, 48)):
   picture_row = a.model_record("picture", picture_manifest, profile)
   text_row = a.model_record("current", manifest, profile)

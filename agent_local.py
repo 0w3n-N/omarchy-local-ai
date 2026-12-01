@@ -1538,7 +1538,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       specific_gpu,
       bool(measured),
       (variant.get("ctx") or 0) if variant else 0,
-      variant["peak_ram_gib"] if variant else 0,
+      variant_memory_gib(variant) or 0,
     )
     rows.append({
       "id": rid,
@@ -1559,9 +1559,10 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       # The recommendation of its kind: the agents' model, or the image model beside it.
       "best": rid in best_ids,
       "active": rid in running,
-      # What the card shows: the measured footprint, context and speed at a
-      # long prompt on this chip.
-      "memory_gib": variant["peak_ram_gib"] if variant else None,
+      # What the card shows: the measured footprint (VRAM on discrete GPUs, RAM on unified/CPU),
+      # host RAM needed, context and speed at a long prompt on this chip.
+      "memory_gib": variant_memory_gib(variant),
+      "ram_gib": variant["peak_ram_gib"] if variant else None,
       # What its setup downloads, when the recipe says.
       "download_gib": recipe.get("download_gib"),
       "context": variant.get("ctx") if variant else None,
@@ -2965,14 +2966,40 @@ def peer_free_gib(manifest):
     return None
 
 
+def variant_memory_gib(variant):
+  """The memory footprint a variant needs: on unified GPUs peak_ram_gib already holds GPU memory
+  (so peak_ram_gib >= peak_gpu_gib); on discrete GPUs VRAM lives apart from host RAM, so the
+  larger of peak_gpu_gib and peak_ram_gib reflects the model's real footprint."""
+  if not variant:
+    return None
+  return max(variant.get("peak_ram_gib", 0), variant.get("peak_gpu_gib", 0))
+
+
+def manifest_discrete_gpu(manifest):
+  gpu_family = (manifest or {}).get("gpu")
+  for gpu in ((manifest or {}).get("profile") or {}).get("gpus") or []:
+    if gpu.get("family") == gpu_family:
+      return not gpu.get("unified", True)
+  return False
+
+
 def memory_used_gib(manifest):
   """The memory a running model holds. An image model's server maps its weights at
   start and reads them in with the first image, so what its start took says
-  nothing: its measured peak does."""
+  nothing: its measured peak does. On a discrete GPU, weights live in VRAM rather
+  than host RAM, so GPU memory leads when larger."""
   observed = manifest.get("observed") or {}
   if manifest_kind(manifest) != "text":
-    return (manifest.get("variant") or {}).get("peak_ram_gib", observed.get("ram_used_gib"))
-  return observed.get("ram_used_gib")
+    variant = manifest.get("variant")
+    if variant:
+      return variant_memory_gib(variant)
+    return observed.get("ram_used_gib")
+  ram = observed.get("ram_used_gib")
+  if manifest_discrete_gpu(manifest):
+    gpu = observed.get("gpu_used_gib")
+    if gpu is not None:
+      return gpu if ram is None else max(ram, gpu)
+  return ram
 
 
 def ram_used_gib(manifest, before, after, peer_before, peer_after):
