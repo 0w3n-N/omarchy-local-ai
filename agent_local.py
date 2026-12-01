@@ -4169,6 +4169,12 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
       room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+    elif gpu.get("vendor") == "nvidia":
+      _, gpu_free = free_memory(gpu)
+      managed_used = sum(((manifest_of(mid) or {}).get("observed") or {}).get("gpu_used_gib") or 0
+                         for mid, (other_card, _, _) in holding.items() if other_card == card)
+      overhead = max(0.0, gpu["memory_gib"] - gpu_free - managed_used)
+      room = max(0.0, room - overhead)
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
@@ -4200,6 +4206,11 @@ def model_record(rid, manifest, profile):
     error = ""
   if not error and unit == "failed":
     error = "Stopped unexpectedly"
+  try:
+    model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+  except LocalError:
+    model_gpu = {}
+  memory_kind = "vram" if (model_gpu.get("vendor") == "nvidia" and not model_gpu.get("unified") and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -4211,6 +4222,7 @@ def model_record(rid, manifest, profile):
     "recipe": rid,
     # text, image, video or music: rows without it are text models.
     "kind": recipe_kind(recipe),
+    "memory_kind": memory_kind,
     # An image model that edits by instruction.
     "edit": bool(recipe.get("edit")),
     **({"vocals": bool(recipe.get("vocals", True))} if recipe_kind(recipe) == "music" else {}),
@@ -4422,9 +4434,11 @@ def status_record(catalog, profile):
     primary_gpu = choose_gpu(profile)
     if primary_gpu.get("vendor") == "nvidia" and not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
       _, vram_free = free_memory(primary_gpu)
+      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index")
       vram_fields = {
         "vram_total_gib": round(primary_gpu["memory_gib"], 1),
         "vram_free_gib": round(vram_free, 1),
+        **({"vram_device": str(vram_device)} if vram_device is not None else {}),
       }
   except LocalError:
     pass

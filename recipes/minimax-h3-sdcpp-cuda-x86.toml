@@ -40,15 +40,15 @@ lora = "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
 # at 56 frames (2.3 s clip in 32.1 s) and 23.1 GiB VRAM at 124 frames (5 s clip in 72.8 s).
 [[variant]]
 peak_ram_gib = 8
-peak_gpu_gib = 22
+peak_gpu_gib = 21.8
 
 # Clips are 24 fps, up to the 15 s H3 is made for. Peak VRAM grew by 1.4 GiB from 56 to 124 frames
-# (~0.021 GiB/frame, budgeted at 0.025), fitting up to 5 s clips in 24 GB VRAM and 15 s on 32 GB+.
+# (~0.021 GiB/frame, budgeted at 0.022), fitting up to 5 s clips in 24 GB VRAM and 15 s on 32 GB+.
 [video]
 fps = 24
 max_seconds = 15
 reference_frames = 56
-gib_per_frame = 0.025
+gib_per_frame = 0.022
 
 [server]
 args = ["--cfg-scale", "1.0", "--steps", "4", "--flash-attn", "on", "--vae-tiling"]

@@ -298,8 +298,10 @@ check("recipe_listing reports peak_gpu_gib and memory_kind=vram on a discrete GP
       len(dgpu_rows) == 1 and dgpu_rows[0]["memory_gib"] == 8 and dgpu_rows[0]["memory_kind"] == "vram", str(dgpu_rows))
 with patch.object(a, "_nvidia_smi", return_value=["16384"]), patch.object(a, "meminfo", return_value={"MemTotal": 128 * 2**30, "MemAvailable": 100 * 2**30}):
   dgpu_status = a.status_record(dgpu_cat, dgpu_profile)
-check("status_record reports vram_total_gib and vram_free_gib on a discrete GPU",
-      dgpu_status.get("vram_total_gib") == 24.0 and dgpu_status.get("vram_free_gib") == 16.0, str(dgpu_status))
+check("status_record reports vram_total_gib, vram_free_gib and vram_device on a discrete NVIDIA GPU",
+      dgpu_status.get("vram_total_gib") == 24.0
+      and dgpu_status.get("vram_free_gib") == 16.0
+      and dgpu_status.get("vram_device") == "GPU-2222", str(dgpu_status))
 check("gpu_used_gib uses peak_gpu_gib for media models and observed gpu_used_gib for text models",
       a.gpu_used_gib({"recipe": {"kind": "music"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 8}, "observed": {"gpu_used_gib": 0.2}}) == 8
       and a.gpu_used_gib({"recipe": {"kind": "text"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3}, "observed": {"gpu_used_gib": 22.9}}) == 22.9)
