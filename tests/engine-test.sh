@@ -363,6 +363,111 @@ check("RAM fit preserves desktop reserve", not a.fits(dict(variant, peak_ram_gib
 with patch.object(a, "free_memory", return_value=(1, 1)), patch.object(a, "top_memory_users", return_value="browser (12 GiB), editor (4 GiB)"), patch.object(a.time, "sleep"):
   raises("headroom failure lists largest memory users", lambda: a.check_headroom(variant, gpu), "browser (12 GiB), editor (4 GiB)")
 
+# make_room stops only the running models holding enough memory in the short pool.
+nv_gpu = {"vendor": "nvidia", "family": "nvidia-rtx5090-laptop", "memory_gib": 24, "unified": False, "nvidia_uuid": "GPU-1"}
+nv_profile = {"gpus": [nv_gpu], "ram_gib": 128}
+h3_var = {"peak_ram_gib": 8, "peak_gpu_gib": 21.8}
+props_map = {
+  "flux2": {"ActiveState": "active", "ControlGroup": "/flux2"},
+  "z": {"ActiveState": "active", "ControlGroup": "/z"},
+  "ace": {"ActiveState": "active", "ControlGroup": "/ace"},
+  "h3": {"ActiveState": "inactive", "ControlGroup": ""},
+}
+vram_map = {"/flux2": int(8.1 * 2**30), "/z": int(10.7 * 2**30), "/ace": 0}
+seen_devices = []
+def fake_vram(cg, device=None):
+  seen_devices.append(device)
+  return vram_map[cg] if device in (None, "GPU-1") else 0
+with (patch.object(a, "free_memory", return_value=(108.0, 4.7)),
+      patch.object(a, "known_models", return_value=list(props_map)),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: props_map[rid]),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "held_vram_bytes", side_effect=fake_vram),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights") as evict):
+  check("make_room on discrete NVIDIA stops only VRAM holders on the selected GPU (skipping idle 0 GiB model)",
+        a.make_room(h3_var, nv_gpu, nv_profile, keep="h3")
+        and [c.args[0] for c in stop.call_args_list] == ["z", "flux2"]
+        and seen_devices == ["GPU-1", "GPU-1", "GPU-1"]
+        and evict.called)
+with (patch.object(a, "free_memory", return_value=(108.0, 14.0)),
+      patch.object(a, "known_models", return_value=list(props_map)),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: props_map[rid]),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "held_vram_bytes", side_effect=fake_vram),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room picks the smallest single holder that frees enough VRAM",
+        a.make_room(h3_var, nv_gpu, nv_profile, keep="h3")
+        and [c.args[0] for c in stop.call_args_list] == ["flux2"])
+with (patch.object(a, "free_memory", return_value=(108.0, 1.0)),
+      patch.object(a, "known_models", return_value=list(props_map)),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: props_map[rid]),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "held_vram_bytes", side_effect=fake_vram),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room stops nothing when even stopping every model wouldn't free enough",
+        not a.make_room(h3_var, nv_gpu, nv_profile, keep="h3") and not stop.called)
+with (patch.object(a, "free_memory", return_value=(4.0, 24.0)),
+      patch.object(a, "known_models", return_value=["nv_model"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/nv"}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 20}}),
+      patch.object(a, "held_bytes", return_value=21 * 2**30),
+      patch.object(a, "held_vram_bytes", return_value=20 * 2**30),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room does not count discrete NVIDIA VRAM toward a CPU model's RAM gap",
+        not a.make_room({"peak_ram_gib": 10, "peak_gpu_gib": 0}, {"vendor": "cpu", "memory_gib": 0, "unified": True}, nv_profile, keep="cpu")
+        and not stop.called)
+with (patch.object(a, "free_memory", return_value=(10.0, 10.0)),
+      patch.object(a, "known_models", return_value=["qwen", "z"]),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {"ActiveState": "active", "ControlGroup": f"/{rid}"} if rid == "qwen" else {"ActiveState": "inactive", "ControlGroup": ""}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 40}}),
+      patch.object(a, "held_bytes", return_value=40 * 2**30),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room stops unified-memory holders when RAM/GPU pool is short",
+        a.make_room({"peak_ram_gib": 14, "peak_gpu_gib": 14}, gpu, profile, keep="z")
+        and [c.args[0] for c in stop.call_args_list] == ["qwen"])
+with (patch.object(a, "free_memory", return_value=(4.0, 4.0)),
+      patch.object(a, "known_models", return_value=["small", "both"]),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {"ActiveState": "active", "ControlGroup": f"/{rid}"}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 5}}),
+      patch.object(a, "held_vram_bytes", side_effect=lambda cg, device=None: (4 if cg == "/small" else 5) * 2**30),
+      patch.object(a, "held_bytes", side_effect=lambda cg: (5 if cg == "/small" else 10) * 2**30),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room prefers a single model covering both RAM and VRAM gaps",
+        a.make_room({"peak_ram_gib": 8, "peak_gpu_gib": 8}, nv_gpu, nv_profile, keep="target")
+        and [c.args[0] for c in stop.call_args_list] == ["both"])
+pair_gpu = dict(gpu, nodes=2, peer="spark-2", memory_gib=120)
+with (patch.object(a, "pair_limits"),
+      patch.object(a, "pair_python", return_value={"ram_available": 20 * 2**30}),
+      patch.object(a, "free_memory", return_value=(20.0, 20.0)),
+      patch.object(a, "known_models", return_value=["old_pair"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/old_pair"}),
+      patch.object(a, "load_model", return_value={"pair": {"nodes": 2, "peer": "spark-2"}, "variant": {"peak_gpu_gib": 80}}),
+      patch.object(a, "held_bytes", return_value=80 * 2**30),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room stops a running paired model on the same peer when switching to another paired model",
+        a.make_room({"peak_ram_gib": 80, "peak_gpu_gib": 80}, pair_gpu, {"gpus": [pair_gpu], "ram_gib": 128}, keep="new_pair")
+        and [c.args[0] for c in stop.call_args_list] == ["old_pair"])
+with (patch.object(a, "pair_limits"),
+      patch.object(a, "pair_python", return_value={"ram_available": 20 * 2**30}),
+      patch.object(a, "free_memory", return_value=(100.0, 100.0)),
+      patch.object(a, "known_models", return_value=["other_pair"]),
+      patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/other_pair"}),
+      patch.object(a, "load_model", return_value={"pair": {"nodes": 2, "peer": "spark-old"}, "variant": {"peak_gpu_gib": 80}}),
+      patch.object(a, "held_bytes", return_value=80 * 2**30),
+      patch.object(a, "stop_unit") as stop):
+  check("make_room does not stop a paired model linked to a different peer to satisfy the new peer's gap",
+        not a.make_room({"peak_ram_gib": 80, "peak_gpu_gib": 80}, pair_gpu, {"gpus": [pair_gpu], "ram_gib": 128}, keep="new_pair")
+        and not stop.called)
+with patch.object(a.subprocess, "run", side_effect=lambda argv, **_: SimpleNamespace(returncode=0, stdout="123, 2048\n" if "-i" in argv and argv[argv.index("-i") + 1] == "GPU-1" else "123, 9999\n")):
+  check("_nvidia_compute_vram_bytes passes -i device to isolate per-GPU VRAM",
+        a._nvidia_compute_vram_bytes(["123"], device="GPU-1") == 2 * 2**30
+        and a._nvidia_compute_vram_bytes(["123"], device="GPU-2") == int(9999 * 2**20))
+
 # A 64 GB Strix Halo whose desktop holds 13 GiB: fit kept its reserve, so start needs only the peak.
 long_ctx = {"ctx": 262144, "peak_ram_gib": 42, "peak_gpu_gib": 40}
 with patch.object(a, "free_memory", return_value=(48.6, 54)), patch.object(a, "choose_gpu", return_value=dict(gpu, memory_gib=54)), patch.object(a, "reclaim_page_cache"):
