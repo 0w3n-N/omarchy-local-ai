@@ -1271,20 +1271,31 @@ done_now, total_now, rate_now = resumed.snapshot()
 check("a resumed download's saved bytes count toward the bar", done_now == 4 * 2**20 and total_now == 10 * 2**20)
 check("a resumed download's saved bytes don't count as speed", rate_now == 0)
 
-# A connection that closes before the file is whole is resumed from the bytes that arrived.
+# A connection that closes before the file is whole is resumed from the bytes that arrived. When
+# every attempt ends short the download fails, and the next one starts from what it saved.
 whole = os.urandom(64)
 cut_record = {"repo": "o/m", "revision": "0" * 40, "path": "m.gguf", "dest": "m.gguf", "size": len(whole), "sha256": hashlib.sha256(whole).hexdigest()}
+cut_part = Path(a.data_dir(), "staging", os.path.basename(a.blob_path(cut_record)) + ".part")
 class Body(io.BytesIO):
   status = 200
 asked = []
-def cut_short(request, timeout=None):
-  asked.append(request.get_header("Range"))
-  body = Body(whole[32:] if asked[-1] else whole[:32])
-  body.status = 206 if asked[-1] else 200
-  return body
-with patch.object(a.urllib.request, "urlopen", cut_short), patch.object(a.time, "sleep"), patch.object(a, "hf_token", return_value=""):
-  a.download(cut_record, SimpleNamespace(add=lambda amount: None, resumed=lambda amount: None))
-check("a download cut short resumes instead of discarding what arrived", asked == [None, "bytes=32-"] and Path(a.blob_path(cut_record)).read_bytes() == whole, repr(asked))
+def cut_after(limit):
+  def urlopen(request, timeout=None):
+    asked.append(request.get_header("Range"))
+    start = int(asked[-1].removeprefix("bytes=").rstrip("-")) if asked[-1] else 0
+    body = Body(whole[start:start + limit])
+    body.status = 206 if asked[-1] else 200
+    return body
+  return urlopen
+quiet = SimpleNamespace(add=lambda amount: None, resumed=lambda amount: None)
+with patch.object(a.time, "sleep"), patch.object(a, "hf_token", return_value=""):
+  with patch.object(a.urllib.request, "urlopen", cut_after(8)):
+    raises("a download cut short on every attempt fails as a download", lambda: a.download(cut_record, quiet), "closed before the file was complete")
+  check("a download that failed short keeps the bytes it has", asked == [None, "bytes=8-", "bytes=16-", "bytes=24-", "bytes=32-"] and cut_part.read_bytes() == whole[:40], repr(asked))
+  asked.clear()
+  with patch.object(a.urllib.request, "urlopen", cut_after(12)):
+    a.download(cut_record, quiet)
+check("a download cut short resumes instead of discarding what arrived", asked == ["bytes=40-", "bytes=52-"] and Path(a.blob_path(cut_record)).read_bytes() == whole, repr(asked))
 
 # Pre-sizing the runtime image reserves its download and unpack share upfront, skipped
 # layers don't spike download speed, and unpacking advances the bar without faking speed.
