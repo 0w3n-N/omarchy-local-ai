@@ -870,6 +870,13 @@ def validate_runtime(rid, runtime, root=None):
       vendor = entry.split("-")[0]
       if (vendor == "nvidia") != ("cdi-nvidia" in devices) or (vendor != "nvidia" and "render" not in devices) or (vendor == "intel" and "kfd" in devices):
         errors.append(f"{where}.gpus: {entry} can't be reached through devices {devices}")
+  if "compute_caps" in runtime:
+    caps = runtime["compute_caps"]
+    if (not isinstance(caps, list) or not caps
+        or not all(isinstance(c, str) and _parse_compute_cap(c[:-1] if c.endswith("+") else c) is not None for c in caps)):
+      errors.append(f"{where}.compute_caps: must be a non-empty list of compute capabilities like '8.6' or '12.0+'")
+    elif "cdi-nvidia" not in devices:
+      errors.append(f"{where}.compute_caps: only applies to NVIDIA runtimes using cdi-nvidia")
   port = runtime.get("port")
   if not isinstance(port, int) or not 1 <= port <= 65535:
     errors.append(f"{where}.port: must be 1-65535")
@@ -1341,9 +1348,35 @@ def load_catalog():
 # ---------------------------------------------------------------- compatibility and best
 
 
+def _parse_compute_cap(value):
+  if not isinstance(value, str):
+    return None
+  match = re.fullmatch(r"(\d+)\.(\d+)", value.strip())
+  return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def compute_cap_supported(runtime, gpu):
+  """Whether `gpu`'s CUDA compute capability matches `runtime`'s optional `compute_caps` list."""
+  caps = runtime.get("compute_caps")
+  if not caps:
+    return True
+  have = _parse_compute_cap(gpu.get("compute_cap"))
+  if have is None:
+    return False
+  for entry in caps:
+    if entry.endswith("+"):
+      floor = _parse_compute_cap(entry[:-1])
+      if floor is not None and have >= floor:
+        return True
+    elif have == _parse_compute_cap(entry):
+      return True
+  return False
+
+
 def runtime_supports(runtime, gpu):
   """Whether the runtime's image works on this GPU: its vendor, its class, or
-  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`."""
+  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`, and its compute capability
+  matches `compute_caps` when the runtime restricts CUDA targets."""
   if bool(runtime.get("pair")) != (gpu.get("nodes", 1) == 2):
     return False
   if runtime_is_cpu(runtime):
@@ -1351,9 +1384,12 @@ def runtime_supports(runtime, gpu):
   if gpu["vendor"] == "cpu":
     return False
   gpus = runtime.get("gpus", [])
-  if gpu["vendor"] == "nvidia" and not gpu.get("unified") and "nvidia-discrete" in gpus:
-    return True
-  return gpu["vendor"] in gpus or gpu_class(gpu["family"]) in gpus
+  matched = (
+    (gpu["vendor"] == "nvidia" and not gpu.get("unified") and "nvidia-discrete" in gpus)
+    or gpu["vendor"] in gpus
+    or gpu_class(gpu["family"]) in gpus
+  )
+  return matched and compute_cap_supported(runtime, gpu)
 
 
 def fits(variant, profile, gpu):
