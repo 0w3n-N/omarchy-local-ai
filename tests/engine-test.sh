@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from types import SimpleNamespace
 from unittest.mock import mock_open, patch
@@ -1504,10 +1505,15 @@ with tempfile.TemporaryDirectory() as fake_overlay:
 with tempfile.TemporaryDirectory() as fake_overlay:
   a.begin_installing("puller-cancel", {"name": "Puller Cancel"})
   cancel_ev = threading.Event()
+  spawned_procs = []
   def slow_popen(argv, **kwargs):
-    return real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
-  threading.Timer(0.15, cancel_ev.set).start()
+    p = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+    spawned_procs.append(p)
+    return p
+  cancel_timer = threading.Timer(0.15, cancel_ev.set)
+  cancel_timer.start()
   cancelled_ok = False
+  t0 = time.monotonic()
   with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=1)), \
        patch.object(a, "_podman_overlay_dir", return_value=fake_overlay), \
        patch.object(a.subprocess, "Popen", side_effect=slow_popen):
@@ -1515,7 +1521,11 @@ with tempfile.TemporaryDirectory() as fake_overlay:
       a.ensure_image("ghcr.io/example/img@sha256:" + "e" * 64, a.Progress(rid="puller-cancel"), expected_layers={"aaaaaaaaaaaa": 512}, rid="puller-cancel", cancel=cancel_ev)
     except a._Cancelled:
       cancelled_ok = True
-  check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "")
+    finally:
+      cancel_timer.cancel()
+  elapsed = time.monotonic() - t0
+  child_terminated = len(spawned_procs) == 1 and spawned_procs[0].returncode is not None and spawned_procs[0].returncode < 0
+  check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and elapsed < 5.0 and child_terminated and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "", f"cancelled={cancelled_ok} elapsed={elapsed:.2f}s rc={spawned_procs[0].returncode if spawned_procs else None}")
   a.clear_installing("puller-cancel")
 
 # _use_setup pulls the runtime image in parallel with missing weight downloads, and cancels the sibling on failure.
