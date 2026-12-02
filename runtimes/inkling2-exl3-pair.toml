@@ -4,9 +4,9 @@
 # OpenAI-compatible API with streaming, reasoning, tool calls and images. torchrun takes the rank and the rendezvous
 # from its PET_* variables. The server checks no key, so on rank 0 the image's Caddy answers on the model's port,
 # refuses any request without the key in I2_API_KEY and streams the rest to the server on loopback.
-image = "ghcr.io/omacom/omarchy-local-ai/inkling2-exl3@sha256:f4387359addabdce7ce6e1a26656bf1ff244221e33a671d46c5e9b2a932d9692"
+image = "ghcr.io/omacom/omarchy-local-ai/inkling2-exl3@sha256:7d054ab7b0bf44319987647a551d2bdacfc8d5035ed4f25bd6bd7ea04921e953"
 tier = "third-party"
-review = "reviews/inkling2-exl3-f4387359adda.toml"
+review = "reviews/inkling2-exl3-7d054ab7b0bf.toml"
 port = 18100
 command = ["serve"]
 listen = { host = "--host", port = "--port" }
