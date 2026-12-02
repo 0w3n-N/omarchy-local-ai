@@ -3039,4 +3039,4 @@ for caddyfile in caddyfiles:
   check(f"{rel} disables admin, auto HTTPS, config persistence and storage cleaning for read-only root",
         needed.issubset(opts), f"missing {sorted(needed - opts)}")
 PY
-python3 -m unittest discover -s "$ROOT/tests" -p "test_mirror_registry.py" -v
+python3 -m unittest discover -s "$ROOT/tests" -p "test_mirror_*.py" -v
