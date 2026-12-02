@@ -278,5 +278,19 @@ class TestMirrorRegistry(unittest.TestCase):
       srv.server_close()
 
 
+  def test_start_honors_stop_requested_during_ensure_image(self):
+    rid = "demo-model"
+    manifest = {"recipe_id": rid, "gpu": 0, "variant": {"ram_gib": 1}, "image": "ghcr.io/omacom/omarchy-local-ai/llamacpp@sha256:" + "a" * 64}
+    def fake_ensure_image(_image):
+      # Simulate `omarchy models stop demo-model` while unit is still inactive
+      with patch.object(a, "unit_props", return_value={"ActiveState": "inactive"}),            patch.object(a, "systemctl") as stop_ctl:
+        a.stop_unit(rid)
+        stop_ctl.assert_called_once()
+    with patch.object(a, "resolve_model", return_value=manifest),          patch.object(a, "unit_active", return_value=False),          patch.object(a, "repair_unit_hooks"),          patch.object(a, "choose_gpu", return_value=0),          patch.object(a, "write_status"),          patch.object(a, "evict_idle_weights"),          patch.object(a, "check_headroom", return_value=(16, 16)),          patch.object(a, "ensure_image", side_effect=fake_ensure_image),          patch.object(a, "systemctl") as start_ctl:
+      args = type("Args", (), {"recipe": rid, "make_room": False})()
+      rc = a._start(args, None, {})
+    self.assertEqual(rc, 1)
+    start_ctl.assert_not_called()
+
 if __name__ == "__main__":
   unittest.main()
