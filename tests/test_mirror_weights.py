@@ -152,14 +152,16 @@ class TestMirrorWeights(unittest.TestCase):
       self.assertEqual(seen_auth["origin"], [])
       self.assertEqual(pathlib.Path(a.blob_path(record)).read_bytes(), payload)
 
-      # 2. Corrupt mirror bytes -> discarded, falls over cleanly to origin
+      # 2. Corrupt mirror bytes -> discarded (progress rolled back), falls over cleanly to origin
       os.unlink(a.blob_path(record))
       mode["mirror"] = "corrupt"
+      prog = a.Progress(total=len(payload))
       with patch.dict(os.environ, {"HF_TOKEN": "hf_secret_123"}), \
            patch.object(a, "weight_urls", return_value=urls):
-        a.download(record, _DummyProgress())
+        a.download(record, prog)
       self.assertEqual(len(seen_auth["origin"]), 1)
       self.assertEqual(pathlib.Path(a.blob_path(record)).read_bytes(), payload)
+      self.assertEqual(prog.done, len(payload))
 
       # 3. Pre-existing .part + bogus Content-Range -> rewrites cleanly from byte 0
       os.unlink(a.blob_path(record))
@@ -252,14 +254,14 @@ vendor = "Test"
 architecture = "dense"
 [[artifacts]]
 repo = "unsloth/demo"
-revision = "{"1" * 40}"
+revision = "{'1' * 40}"
 license = "apache-2.0"
 files = ["m.gguf"]
 model = "m.gguf"
 """)
       (cat / "recipes" / "weights.lock.json").write_text(json.dumps({
         "schema": 1,
-        "repos": {f"unsloth/demo@{"1" * 40}": [{"path": "m.gguf", "size": len(data), "sha256": sha}]},
+        "repos": {f"unsloth/demo@{'1' * 40}": [{"path": "m.gguf", "size": len(data), "sha256": sha}]},
       }))
       host = f"http://127.0.0.1:{srv.server_port}"
       self.assertEqual(a.cmd_mirror_check([str(cat), "--weights-only", "--weights-host", host]), 0)

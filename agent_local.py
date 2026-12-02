@@ -2061,8 +2061,8 @@ class Progress:
     """Bytes already on disk from an interrupted download: done, but not part
     of the speed, so every sample moves up with them."""
     with self.lock:
-      self.done += amount
-      self.samples = [(at, done + amount) for at, done in self.samples]
+      self.done = max(0, self.done + amount)
+      self.samples = [(at, max(0, done + amount)) for at, done in self.samples]
     self.publish()
 
   def pulled(self, got, total, skipped=0, extract_done=None, extract_total=None):
@@ -2129,6 +2129,16 @@ def download(record, progress, cancel=None):
   urls = weight_urls(record)
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
   part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
+  counted = 0
+
+  def reset_part():
+    nonlocal counted
+    if os.path.exists(part):
+      os.unlink(part)
+    if counted:
+      progress.resumed(-counted)
+      counted = 0
+
   if os.path.exists(part):
     part_size = os.path.getsize(part)
     if part_size > record["size"]:
@@ -2141,6 +2151,7 @@ def download(record, progress, cancel=None):
       os.unlink(part)
     elif part_size > 0:
       progress.resumed(part_size)
+      counted = part_size
 
   last_error = None
   for url_idx, url in enumerate(urls):
@@ -2152,7 +2163,7 @@ def download(record, progress, cancel=None):
         raise _Cancelled()
       offset = os.path.getsize(part) if os.path.exists(part) else 0
       if offset > record["size"]:
-        os.unlink(part)
+        reset_part()
         offset = 0
       if offset == record["size"] and record["size"] > 0:
         source_ok = True
@@ -2163,13 +2174,16 @@ def download(record, progress, cancel=None):
           if offset:
             if response.status == 206:
               if not _valid_content_range(response.headers.get("Content-Range"), offset, record["size"]):
-                os.unlink(part)
+                reset_part()
                 raise OSError(f"Invalid Content-Range {response.headers.get('Content-Range')!r} for offset {offset}")
               mode = "ab"
             elif response.status == 200:
+              if counted:
+                progress.resumed(-counted)
+                counted = 0
               mode = "wb"
             else:
-              os.unlink(part)
+              reset_part()
               raise OSError(f"Unexpected HTTP {response.status} for Range resume")
           else:
             if response.status != 200:
@@ -2181,11 +2195,12 @@ def download(record, progress, cancel=None):
                 raise _Cancelled()
               handle.write(chunk)
               progress.add(len(chunk))
+              counted += len(chunk)
         got = os.path.getsize(part) if os.path.exists(part) else 0
         if got < record["size"]:
           raise OSError(f"Short read ({got} of {record['size']} bytes)")
         if got > record["size"]:
-          os.unlink(part)
+          reset_part()
           raise OSError(f"Oversized read ({got} of {record['size']} bytes)")
         source_ok = True
         break
@@ -2198,7 +2213,7 @@ def download(record, progress, cancel=None):
         code = error.code
         error.close()
         if code == 416 and os.path.exists(part):
-          os.unlink(part)
+          reset_part()
           continue
         if not is_last and code in (403, 404, 410):
           break
@@ -2223,11 +2238,10 @@ def download(record, progress, cancel=None):
       if verify_file(part, record):
         _promote_part(part, record)
         return
-      os.unlink(part)
+      reset_part()
       last_error = LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
     if not is_last:
-      if os.path.exists(part):
-        os.unlink(part)
+      reset_part()
       host = urllib.parse.urlparse(url).hostname or url
       next_host = urllib.parse.urlparse(urls[url_idx + 1]).hostname or urls[url_idx + 1]
       say(f"  mirror {host} failed for {record['path']}, retrying via {next_host}")
