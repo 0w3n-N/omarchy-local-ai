@@ -77,7 +77,7 @@ COPY Caddyfile /etc/caddy/Caddyfile
 COPY serve /usr/bin/serve
 ENV PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     PYTHONPATH=/opt/inkling2/exllamav3
-RUN python3 -c "import torch, exllamav3, transformers, fastapi, uvicorn, starlette, marisa_trie, jinja2, PIL, safetensors, tokenizers; print('torch:', torch.__version__, 'archs:', torch.cuda.get_arch_list())"
+RUN python3 -c "import torch, torchvision, exllamav3, transformers, fastapi, uvicorn, starlette, marisa_trie, jinja2, PIL, safetensors, tokenizers; from transformers.models.inkling2.image_processing_inkling2 import Inkling2ImageProcessor; print('torch:', torch.__version__, 'torchvision:', torchvision.__version__, 'archs:', torch.cuda.get_arch_list())"
 LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai" \
       org.opencontainers.image.description="Inkling 2 Small's EXL3 server for two DGX Sparks, for omarchy-local-ai" \
       org.opencontainers.image.licenses="MIT"
