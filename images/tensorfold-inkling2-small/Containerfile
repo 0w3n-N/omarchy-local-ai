@@ -133,9 +133,15 @@ COPY --from=cublas /opt/cuda/NVIDIA-CUDA-EULA.txt /opt/tensorfold/share/doc/tens
 COPY --from=nccl /opt/nccl/lib /opt/cuda/nccl
 COPY --from=nccl /opt/nccl/NCCL-LICENSE.txt /opt/tensorfold/share/doc/tensorfold/LICENSES-nccl/NCCL-LICENSE.txt
 RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native && \
-    test -f /opt/cuda/lib/libcublasLt.so.13 && test -f /opt/cuda/nccl/libnccl.so.2 && \
-    test -f /opt/tensorfold/native/lib/libtfgrammar.so && \
-    test -f /opt/tensorfold/native/lib/libturbojpeg.so.0 && test -f /opt/tensorfold/native/lib/libwebpdecoder.so.3
+    for f in /opt/tensorfold/native/bin/tensorfold-native \
+             /opt/cuda/lib/libcublasLt.so.13 \
+             /opt/cuda/nccl/libnccl.so.2 \
+             /opt/tensorfold/native/lib/libtfgrammar.so \
+             /opt/tensorfold/native/lib/libturbojpeg.so.0 \
+             /opt/tensorfold/native/lib/libwebpdecoder.so.3; do \
+      test -f "$f" || exit 1; \
+      ! LD_LIBRARY_PATH=/opt/cuda/lib:/opt/cuda/nccl:/opt/tensorfold/native/lib ldd "$f" | grep 'not found' | grep -qv 'libcuda\.so\.1'; \
+    done
 # The root file system is read only under omarchy-local-ai; HOME=/state holds each rank's writable cache
 # (compiled CUDA kernels and checkpoint digests) between starts.
 ENV HOME=/state \
