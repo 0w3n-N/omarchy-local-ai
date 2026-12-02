@@ -135,11 +135,12 @@ music = ["ace-step-1.5-turbo-acestep-cuda-x86"]
 
 # On an RTX 5060 Ti (16 GB VRAM, also driving the desktop), FLUX.2 Klein 4B (10.7 GiB, 4.4 s an image)
 # and ACE-Step 1.5 Turbo (6.6 GiB, a 180 s song in 26 s) via CUDA. Z-Image Turbo peaks at 13.4 GiB, more
-# than such a card has free beside a desktop. Inkling 2 Mini's CUDA build needs 23 GiB: with 16 layers'
+# than such a card has free beside a desktop, so it runs with its weights offloaded to RAM (7.0 GiB, 8.0 s
+# an image). Inkling 2 Mini's CUDA build needs 23 GiB: with 16 layers'
 # experts in RAM (--n-cpu-moe 16 --no-op-offload, 64K) it fits but decodes at 19 tok/s and reads a 38.6K
 # prompt at 106 tok/s (6 min to the first token), too slow to recommend.
 [[class]]
 gpu = "nvidia-rtx5060-ti"
 vram_class = 16
-images = ["flux2-klein-4b-sdcpp-cuda-x86"]
+images = ["flux2-klein-4b-sdcpp-cuda-x86", "z-image-turbo-sdcpp-cuda-x86"]
 music = ["ace-step-1.5-turbo-acestep-cuda-x86"]
