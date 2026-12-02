@@ -1489,15 +1489,19 @@ def fits(variant, profile, gpu):
   return True, ""
 
 
+def ordered_variants(recipe, gpu):
+  discrete = discrete_gpu(gpu)
+  return sorted(recipe.get("variant", []),
+                key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
+
+
 def pick_variant(recipe, profile, gpu, ctx=None):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
   # An image model's variants have no context and go by memory alone. On a discrete GPU a variant
   # sized for its VRAM comes first at the same context: one sized for unified memory counts the
   # GPU's share as RAM, which a card's weights don't take.
-  discrete = discrete_gpu(gpu)
-  variants = sorted(recipe.get("variant", []),
-                    key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
+  variants = ordered_variants(recipe, gpu)
   if ctx:
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
@@ -1518,6 +1522,34 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
   if not runtime_supports(runtime, gpu):
     return None, f"runtime {recipe.get('runtime')} can't run on {gpu['family']}"
   return pick_variant(recipe, profile, gpu, ctx)
+
+
+def local_held_vram_gib(gpu):
+  """The VRAM of a discrete card that running local models hold: what stopping them would free."""
+  held = 0
+  for rid in known_models():
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") in ("active", "activating", "reloading") and props.get("ControlGroup"):
+      held += gpu_held_vram_bytes(props["ControlGroup"], gpu)
+  return gib(held)
+
+
+def roomy_variant(recipe, variant, profile, gpu):
+  """The variant to set up on a discrete card that something besides local models shares, such
+  as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
+  and never what the desktop leaves of it: a 15 GiB variant on a 16 GB card whose desktop holds
+  2. Stopping every local model wouldn't make that room, so the next variant at the same context
+  that fits what the card can give is the one to set up, and the first stays where none does."""
+  if not discrete_gpu(gpu) or variant["peak_gpu_gib"] <= 0:
+    return variant
+  room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
+  if variant["peak_gpu_gib"] <= room:
+    return variant
+  for other in ordered_variants(recipe, gpu):
+    if (other is not variant and other.get("ctx") == variant.get("ctx") and 0 < other["peak_gpu_gib"] <= room
+        and fits(other, profile, gpu)[0]):
+      return other
+  return variant
 
 
 def match_class(best, profile, gpu, field="recipes"):
@@ -4126,6 +4158,11 @@ def cmd_use(argv):
       say(f"{rid} is experimental: kept for trying, and not recommended for any machine")
     elif recipe.get("retired"):
       say(f"{rid} is retired: no longer offered or recommended, and kept so a setup of it keeps working")
+  roomy = roomy_variant(catalog.recipes[rid], variant, profile, gpu)
+  if roomy is not variant:
+    say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of the GPU's memory, more than what else uses the card leaves: "
+        f"setting up the one sized for {roomy['peak_gpu_gib']:g} GiB")
+    variant = roomy
   measured_load = load_measurement(catalog, catalog.recipes[rid], profile, gpu).get("load_seconds")
   # Before a detached setup leaves this process, so polkit can still ask in the user's session.
   raise_gpu_memory(variant, gpu, args.detach)
@@ -4283,6 +4320,9 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     "measured_load_seconds": measured_load,
   }
+  if variant != compatibility(catalog, rid, profile, gpu, variant.get("ctx"))[0]:
+    # Set up for the room the card had: kept, so the larger variant isn't offered as an update.
+    manifest["variant_for_room"] = True
   if runtime.get("pair"):
     pair_setup(rid, manifest, runtime, profile["pair"])
   _, _, _, skipped = server_invocation(runtime, recipe, variant, roles, rid)
@@ -4544,6 +4584,9 @@ def pending_update(manifest, catalog, profile):
     variant, _ = compatibility(catalog, rid, profile, gpu, manifest["variant"].get("ctx"))
     if variant is None:
       return None
+    # A variant set up for the room the card had stays while the recipe still lists it.
+    if manifest.get("variant_for_room") and manifest["variant"] in recipe.get("variant", []):
+      variant = manifest["variant"]
     change = {
       # By digest: an image that only moved to another name is the same image.
       "image": runtime["image"].rpartition("@")[2] != manifest["image"].rpartition("@")[2],

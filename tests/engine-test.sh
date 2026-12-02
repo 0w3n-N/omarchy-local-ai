@@ -274,6 +274,30 @@ check("a longer context that outgrows a card's VRAM gives way to the shorter one
       a.pick_variant(text_both, dict(big_card, gpus=[card_16]), card_16)[0]["ctx"] == 65536
       and a.pick_variant(text_both, big_card, amd_card)[0]["ctx"] == 131072
       and a.pick_variant(text_both, apu_profile, found_amd[1])[0]["ctx"] == 131072)
+# Fit goes by the card's size: a card that also drives a desktop can't give the largest variant its
+# 15 GiB, however many models stop, so use sets up the next one that fits what the card can give.
+full_variant = {"peak_ram_gib": 4, "peak_gpu_gib": 15}
+offload_variant = {"peak_ram_gib": 14, "peak_gpu_gib": 8, "args": ["--offload-to-cpu"]}
+shared_card = {"kind": "image", "variant": [full_variant, offload_variant]}
+card_profile = dict(big_card, gpus=[card_16])
+def roomy(recipe, variant, free_vram, held=0.0, gpu=card_16, profile=card_profile):
+  with (patch.object(a, "free_memory", return_value=(40.0, free_vram)),
+        patch.object(a, "local_held_vram_gib", return_value=held)):
+    return a.roomy_variant(recipe, variant, profile, gpu)
+check("a card with room for the largest variant keeps it, counting what running models would free",
+      a.pick_variant(shared_card, card_profile, card_16)[0] is full_variant
+      and roomy(shared_card, full_variant, 15.2) is full_variant
+      and roomy(shared_card, full_variant, 4.0, held=11.5) is full_variant)
+check("a card whose desktop leaves less than the largest variant needs takes the next one that fits the room",
+      roomy(shared_card, full_variant, 13.6) is offload_variant
+      and roomy(shared_card, full_variant, 6.6, held=7.0) is offload_variant)
+check("the largest variant stays where no other fits the room, the RAM, or the same context",
+      roomy(shared_card, full_variant, 5.0) is full_variant
+      and roomy(shared_card, full_variant, 13.6, profile=dict(card_profile, ram_gib=16)) is full_variant
+      and roomy(text_both, text_both["variant"][1], 13.6) is text_both["variant"][1]
+      and roomy({"variant": [dict(full_variant, ctx=65536), dict(offload_variant, ctx=32768)]}, full_variant, 13.6) is full_variant)
+check("a unified GPU, whose desktop shares its RAM by design, is left alone",
+      roomy(shared_card, full_variant, 13.6, gpu=found_amd[1], profile=apu_profile) is full_variant)
 
 amd_cg = Path(os.environ["HOME"]) / "amd-cg"
 amd_proc = Path(os.environ["HOME"]) / "amd-proc"
@@ -1235,6 +1259,18 @@ retuned = dict(recipe, server={"args": recipe.get("server", {}).get("args", []) 
 check("new server arguments are an update", update_for(retuned, runtime) == {"image": False, "weights": False, "settings": True, "download_bytes": None})
 check("a new warm-up is an update", update_for(recipe, dict(runtime, warmup={"prompts": 1, "pieces": 20000})) == {"image": False, "weights": False, "settings": True, "download_bytes": None})
 check("a recipe the catalog dropped has no update", a.pending_update(manifest, SimpleNamespace(recipes={}, runtimes={}), profile) is None)
+# A variant set up for the room a shared card had is kept: the larger one the catalog picks is no
+# update, until the recipe stops listing the one that was set up.
+larger = dict(manifest["variant"], args=["--slots", "4"])
+def room_update(recipe_now, **flag):
+  now = SimpleNamespace(recipes={"current": recipe_now}, runtimes={recipe_now["runtime"]: runtime})
+  with patch.object(a, "choose_gpu", return_value=gpu), patch.object(a, "compatibility", return_value=(larger, "")):
+    return a.pending_update(dict(manifest, **flag), now, profile)
+two_sizes = dict(recipe, variant=[larger, manifest["variant"]])
+check("a variant set up for a card's room is not updated to the larger one",
+      room_update(two_sizes, variant_for_room=True) is None
+      and room_update(two_sizes)["settings"]
+      and room_update(dict(recipe, variant=[larger]), variant_for_room=True)["settings"])
 # A pair's workers start from the manifest's own pair table, so a change there is an update too.
 check("a paired runtime's new worker settings are an update", update_for(recipe, dict(runtime, pair={"nodes": 2, "env": {"RESERVE": "9"}}))["settings"])
 # The download is sized by refresh, which asks the registry and Hugging Face, and shown once it has:
