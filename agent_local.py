@@ -10,6 +10,7 @@ server answers only with the key. See docs/engine.md.
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import fnmatch
 import hashlib
@@ -114,7 +115,7 @@ GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
 MIN_AMD_UNIFIED_CU = 8
 # Intel integrated graphics on the xe kernel driver (Lunar Lake and newer) is a GPU here. Those
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
-INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v"}
+INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20b": "intel-arc-b580"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
 VENDORS = ("amd", "intel", "nvidia")
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
@@ -312,7 +313,7 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
     if unified and 0 < cus < MIN_AMD_UNIFIED_CU:
       continue
     gfx = gfx_name(version)
-    gpus.append({
+    card = {
       "vendor": "amd",
       "family": GFX_FAMILIES.get(gfx, f"amd-{gfx}"),
       "gfx": gfx,
@@ -322,8 +323,57 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
       "unified": unified,
       "memory_gib": round(gib(vram + gtt), 2),
       "sysfs": device,
-    })
+    }
+    if not unified:
+      # A discrete card holds a model in its own VRAM, like a discrete NVIDIA card: what spills
+      # into GTT runs from system RAM over PCIe, too slow to count, so VRAM is all it addresses.
+      card.update({
+        "memory_gib": card["vram_gib"],
+        "max_memory_gib": card["vram_gib"],
+        "vram_class": vram_class(card["vram_gib"]),
+        "pdev": os.path.basename(os.path.realpath(device)),
+      })
+    gpus.append(card)
   return gpus
+
+
+# xe's DRM_IOCTL_XE_DEVICE_QUERY (_IOWR('d', 0x40), a 40-byte struct drm_xe_device_query) asking for
+# DRM_XE_DEVICE_QUERY_MEM_REGIONS: each region is 88 bytes, VRAM being memory class 1. It needs no
+# privilege, and is the only place xe gives a card's VRAM size: sysfs has none, and BAR 2 is the
+# resizable BAR's size, not the memory's.
+XE_DEVICE_QUERY = (3 << 30) | (40 << 16) | (ord("d") << 8) | 0x40
+XE_QUERY_MEM_REGIONS = 1
+XE_MEM_REGION_VRAM = 1
+
+
+def xe_vram(render_node):
+  """(total, used) bytes of an xe card's VRAM, from the driver's memory-region query, or None."""
+  try:
+    fd = os.open(render_node, os.O_RDWR | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    head = bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, 0, 0, 0, 0))
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, head)
+    size = struct.unpack_from("<QII", head)[2]
+    if size < 8:
+      return None
+    buffer = ctypes.create_string_buffer(size)
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, size, ctypes.addressof(buffer), 0, 0)))
+    data = buffer.raw
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+  total = used = 0
+  for index in range(struct.unpack_from("<I", data)[0]):
+    if 8 + (index + 1) * 88 > len(data):
+      break
+    mem_class, _, _, region_total, region_used = struct.unpack_from("<HHIQQ", data, 8 + index * 88)
+    if mem_class == XE_MEM_REGION_VRAM:
+      total += region_total
+      used += region_used
+  return (total, used) if total else None
 
 
 def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
@@ -341,10 +391,32 @@ def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
     pci_id = _read(os.path.join(device, "device"))
     # Integrated graphics is always the device at 00:02.0; an Arc card has memory of its own.
     # The older i915 driver's GPUs are left out: too slow for the models to be worth it.
-    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id or os.path.basename(os.path.realpath(device)) != "0000:00:02.0"
+    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id
         or os.path.basename(os.path.realpath(os.path.join(device, "driver"))) != "xe"):
       continue
     family = INTEL_FAMILIES.get(pci_id, f"intel-xe-{pci_id.removeprefix('0x')}")
+    address = os.path.basename(os.path.realpath(device))
+    if address != "0000:00:02.0":
+      # An Arc card holds a model in its own VRAM, judged like any discrete card; one whose
+      # memory xe won't report is left out.
+      vram = xe_vram(f"/dev/dri/{render}")
+      if not vram:
+        continue
+      vram_gib = round(gib(vram[0]), 2)
+      gpus.append({
+        "vendor": "intel",
+        "family": family,
+        "render_node": f"/dev/dri/{render}",
+        "vram_gib": vram_gib,
+        "gtt_gib": 0,
+        "unified": False,
+        "memory_gib": vram_gib,
+        "max_memory_gib": vram_gib,
+        "vram_class": vram_class(vram_gib),
+        "pdev": address,
+        "sysfs": "",
+      })
+      continue
     gpus.append({
       "vendor": "intel",
       "family": family,
@@ -431,6 +503,18 @@ def gpu_rank(gpu):
   return (gpu.get("nodes", 1), 0 if gpu.get("unified") else 1, gpu["memory_gib"])
 
 
+def discrete_gpu(gpu):
+  """A card with its own VRAM, a discrete NVIDIA, AMD or Intel GPU: its weights live apart from host RAM."""
+  return gpu.get("vendor") in ("nvidia", "amd", "intel") and not gpu.get("unified", True)
+
+
+def discrete_variant(variant):
+  """A variant sized for a discrete GPU: on unified memory the GPU's share is RAM, so a variant
+  for it holds peak_ram_gib >= peak_gpu_gib, and one that needs less RAM than GPU memory can
+  only be one whose weights sit in a card's own VRAM."""
+  return variant["peak_ram_gib"] < variant["peak_gpu_gib"]
+
+
 def gpu_memory_class(profile, gpu):
   if not gpu.get("unified") and gpu.get("vram_class") is not None:
     return ("vram_class", gpu["vram_class"])
@@ -461,7 +545,7 @@ def gpu_memory_ceiling_gib(gpu, ram_gib):
   has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], ram_gib - RESERVE_GIB), 2)
-  if gpu["vendor"] == "intel":
+  if gpu["vendor"] == "intel" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
   return gpu["memory_gib"]
 
@@ -1398,16 +1482,26 @@ def fits(variant, profile, gpu):
   ceiling = gpu.get("max_memory_gib", gpu["memory_gib"])
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > ceiling:
     return False, f"needs {variant['peak_gpu_gib']:g} GiB GPU-addressable memory, this GPU has {ceiling:.1f}"
+  if discrete_variant(variant) and not discrete_gpu(gpu):
+    return False, f"sized for a discrete GPU's own {variant['peak_gpu_gib']:g} GiB of VRAM"
   if variant["peak_ram_gib"] + RESERVE_GIB > profile["ram_gib"]:
     return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.1f}"
   return True, ""
 
 
+def ordered_variants(recipe, gpu):
+  discrete = discrete_gpu(gpu)
+  return sorted(recipe.get("variant", []),
+                key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
+
+
 def pick_variant(recipe, profile, gpu, ctx=None):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
-  # An image model's variants have no context and go by memory alone.
-  variants = sorted(recipe.get("variant", []), key=lambda v: (v.get("ctx") or 0, v["peak_ram_gib"]), reverse=True)
+  # An image model's variants have no context and go by memory alone. On a discrete GPU a variant
+  # sized for its VRAM comes first at the same context: one sized for unified memory counts the
+  # GPU's share as RAM, which a card's weights don't take.
+  variants = ordered_variants(recipe, gpu)
   if ctx:
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
@@ -1430,9 +1524,37 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
   return pick_variant(recipe, profile, gpu, ctx)
 
 
+def local_held_vram_gib(gpu):
+  """The VRAM of a discrete card that running or stopping local models hold: what letting them finish stopping would free."""
+  held = 0
+  for rid in known_models():
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") in ("active", "activating", "reloading", "deactivating") and props.get("ControlGroup"):
+      held += gpu_held_vram_bytes(props["ControlGroup"], gpu)
+  return gib(held)
+
+
+def roomy_variant(recipe, variant, profile, gpu):
+  """The variant to set up on a discrete card that something besides local models shares, such
+  as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
+  and never what the desktop leaves of it: a 15 GiB variant on a 16 GB card whose desktop holds
+  2. Stopping every local model wouldn't make that room, so the next variant at the same context
+  that fits what the card can give is the one to set up, and the first stays where none does."""
+  if not discrete_gpu(gpu) or variant["peak_gpu_gib"] <= 0:
+    return variant
+  room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
+  if variant["peak_gpu_gib"] <= room:
+    return variant
+  for other in ordered_variants(recipe, gpu):
+    if (other is not variant and other.get("ctx") == variant.get("ctx") and 0 < other["peak_gpu_gib"] <= room
+        and fits(other, profile, gpu)[0]):
+      return other
+  return variant
+
+
 def match_class(best, profile, gpu, field="recipes"):
   """The class this machine takes its `field` list from: its own GPU class at its memory class
-  (ram_class for unified GPUs, vram_class for discrete NVIDIA GPUs), or, where that lists none,
+  (ram_class for unified GPUs, vram_class for discrete GPUs), or, where that lists none,
   the nearest smaller memory class of the same GPU that does. A bigger machine recommends what
   a smaller one does until best.toml says otherwise, so a recommendation needs measuring only
   on the smallest machine that makes it."""
@@ -1540,7 +1662,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       (variant.get("ctx") or 0) if variant else 0,
       variant_memory_gib(variant) or 0,
     )
-    discrete_vram = bool(variant and own is not None and own.get("vendor") == "nvidia" and not own.get("unified") and variant["peak_gpu_gib"] > 0)
+    discrete_vram = bool(variant and own is not None and discrete_gpu(own) and variant["peak_gpu_gib"] > 0)
     rows.append({
       "id": rid,
       "kind": kind,
@@ -2788,9 +2910,15 @@ def free_memory(gpu):
   # the kernel gives them back under pressure, and the next model loads into them.
   available = gib(mem.get("MemAvailable", 0) + mem.get("GPUReclaim", 0))
   gpu_free = gpu["memory_gib"]
-  if gpu.get("sysfs"):
+  if gpu.get("sysfs") and discrete_gpu(gpu):
+    gpu_free = gpu["memory_gib"] - gib(int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0))
+  elif gpu.get("sysfs"):
     used = int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0) + int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
     gpu_free = gpu["memory_gib"] - gib(used)
+  elif gpu["vendor"] == "intel" and discrete_gpu(gpu):
+    vram = xe_vram(gpu["render_node"])
+    if vram:
+      gpu_free = gib(vram[0] - vram[1])
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
   elif gpu["vendor"] == "nvidia" and not gpu.get("unified"):
@@ -2910,8 +3038,7 @@ def make_room(variant, gpu, profile, keep):
   gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
   if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
     return False
-  discrete_vram = gpu.get("vendor") == "nvidia" and not gpu.get("unified")
-  gpu_device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
+  discrete_vram = discrete_gpu(gpu)
   has_discrete_nv = any(card.get("vendor") == "nvidia" and not card.get("unified") for card in profile.get("gpus", []))
   held = {}
   for rid in known_models():
@@ -2935,7 +3062,7 @@ def make_room(variant, gpu, profile, keep):
     else:
       r = 0.0
     if discrete_vram:
-      g = gib(held_vram_bytes(cgroup, device=gpu_device))
+      g = gib(gpu_held_vram_bytes(cgroup, gpu))
     elif (gpu.get("vendor") != "cpu"
           and model_gpu.get("vendor") == gpu.get("vendor")
           and model_gpu.get("render_node") == gpu.get("render_node")
@@ -4036,6 +4163,11 @@ def cmd_use(argv):
       say(f"{rid} is experimental: kept for trying, and not recommended for any machine")
     elif recipe.get("retired"):
       say(f"{rid} is retired: no longer offered or recommended, and kept so a setup of it keeps working")
+  roomy = roomy_variant(catalog.recipes[rid], variant, profile, gpu)
+  if roomy is not variant:
+    say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of the GPU's memory, more than what else uses the card leaves: "
+        f"setting up the one sized for {roomy['peak_gpu_gib']:g} GiB")
+    variant = roomy
   measured_load = load_measurement(catalog, catalog.recipes[rid], profile, gpu).get("load_seconds")
   # Before a detached setup leaves this process, so polkit can still ask in the user's session.
   raise_gpu_memory(variant, gpu, args.detach)
@@ -4193,6 +4325,9 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     "measured_load_seconds": measured_load,
   }
+  if variant != compatibility(catalog, rid, profile, gpu, variant.get("ctx"))[0]:
+    # Set up for the room the card had: kept, so the larger variant isn't offered as an update.
+    manifest["variant_for_room"] = True
   if runtime.get("pair"):
     pair_setup(rid, manifest, runtime, profile["pair"])
   _, _, _, skipped = server_invocation(runtime, recipe, variant, roles, rid)
@@ -4399,7 +4534,7 @@ def model_record(rid, manifest, profile):
     model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
   except LocalError:
     model_gpu = {}
-  memory_kind = "vram" if (model_gpu.get("vendor") == "nvidia" and not model_gpu.get("unified") and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
+  memory_kind = "vram" if (discrete_gpu(model_gpu) and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -4454,6 +4589,9 @@ def pending_update(manifest, catalog, profile):
     variant, _ = compatibility(catalog, rid, profile, gpu, manifest["variant"].get("ctx"))
     if variant is None:
       return None
+    # A variant set up for the room the card had stays while the recipe still lists it.
+    if manifest.get("variant_for_room") and manifest["variant"] in recipe.get("variant", []):
+      variant = manifest["variant"]
     change = {
       # By digest: an image that only moved to another name is the same image.
       "image": runtime["image"].rpartition("@")[2] != manifest["image"].rpartition("@")[2],
@@ -4621,9 +4759,9 @@ def status_record(catalog, profile):
   vram_fields = {}
   try:
     primary_gpu = choose_gpu(profile)
-    if primary_gpu.get("vendor") == "nvidia" and not primary_gpu.get("unified") and primary_gpu.get("memory_gib", 0) > 0:
+    if discrete_gpu(primary_gpu) and primary_gpu.get("memory_gib", 0) > 0:
       _, vram_free = free_memory(primary_gpu)
-      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index")
+      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index") or primary_gpu.get("pdev")
       vram_fields = {
         "vram_total_gib": round(primary_gpu["memory_gib"], 1),
         "vram_free_gib": round(vram_free, 1),
@@ -4720,7 +4858,8 @@ def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
   """What the processes of one cgroup hold now that the machine can't take back: their anonymous
   memory, the GPU memory mapped from system RAM (GTT) that the driver charges to no cgroup,
   counted once per GPU client however many descriptors, or processes forked after opening the
-  GPU, share it, and any discrete NVIDIA VRAM held by those processes. The file cache they read
+  GPU, share it, and any discrete NVIDIA VRAM held by those processes (a discrete AMD card's VRAM
+  is charged as drm-memory-vram, which this leaves out like any VRAM). The file cache they read
   weights through isn't held: the kernel counts it as available, and frees it under pressure."""
   base = os.path.join(cgroup_root, cgroup.lstrip("/"))
   held = 0
@@ -4760,10 +4899,47 @@ def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
   return _nvidia_compute_vram_bytes(pids, device=device)
 
 
+# What each driver calls a client's VRAM in fdinfo: amdgpu's drm-memory-vram, xe's resident vram0.
+FDINFO_VRAM_KEYS = ("drm-memory-vram", "drm-resident-vram0")
+
+
+def drm_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+  """Discrete AMD or Intel VRAM held by the processes of one cgroup on the card at PCI address
+  `pdev`, from each GPU client's VRAM in fdinfo, counted once per client however many descriptors
+  share it."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  clients = {}
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" not in files:
+      continue
+    for pid in _read(os.path.join(folder, "cgroup.procs")).split():
+      try:
+        names = os.listdir(os.path.join(proc, pid, "fdinfo")) if pid.isdigit() else []
+      except OSError:
+        continue
+      for name in names:
+        fields = {}
+        for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
+          key, _, value = line.partition(":")
+          fields[key] = value.strip()
+        client = fields.get("drm-client-id")
+        vram = next((fields[key] for key in FDINFO_VRAM_KEYS if key in fields), "").split()
+        if client and fields.get("drm-pdev") == pdev and vram and vram[0].isdigit():
+          clients[client] = int(vram[0]) * (1024 if vram[1:] == ["KiB"] else 2**20 if vram[1:] == ["MiB"] else 1)
+  return sum(clients.values())
+
+
+def gpu_held_vram_bytes(cgroup, gpu):
+  """The VRAM one cgroup holds on a discrete GPU, from the driver of its vendor."""
+  if gpu.get("vendor") in ("amd", "intel"):
+    return drm_held_vram_bytes(cgroup, gpu.get("pdev", ""))
+  return held_vram_bytes(cgroup, device=gpu.get("nvidia_uuid") or gpu.get("nvidia_index"))
+
+
 def cmd_memory(argv):
   """What each running model holds now, in GiB, for the panel's memory bar: observed.ram_used_gib
   is what it took to load, and an idle model may since have let much of that go. On a discrete
-  NVIDIA GPU, reports VRAM held so the figure matches the card's VRAM pool."""
+  GPU, reports VRAM held so the figure matches the card's VRAM pool."""
   parser = argparse.ArgumentParser(prog="omarchy models memory")
   parser.add_argument("--json", action="store_true")
   args = parser.parse_args(argv)
@@ -4777,9 +4953,8 @@ def cmd_memory(argv):
         gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
       except LocalError:
         gpu = {}
-      if gpu.get("vendor") == "nvidia" and not gpu.get("unified"):
-        device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
-        held[rid] = round(gib(held_vram_bytes(props["ControlGroup"], device=device)), 1)
+      if discrete_gpu(gpu):
+        held[rid] = round(gib(gpu_held_vram_bytes(props["ControlGroup"], gpu)), 1)
       else:
         held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
   if args.json:
