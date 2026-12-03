@@ -1860,6 +1860,10 @@ def download(record, progress, cancel=None):
               raise _Cancelled()
             handle.write(chunk)
             progress.add(len(chunk))
+      # http.client ends a body the server cut short as it ends a whole one, so a short file is
+      # a dropped connection: resume it rather than fail its hash and discard what arrived.
+      if os.path.getsize(part) < record["size"]:
+        raise ConnectionError("the connection closed before the file was complete")
       break
     except _Cancelled:
       raise
