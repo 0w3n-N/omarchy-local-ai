@@ -1831,36 +1831,126 @@ def hf_token():
   return token
 
 
-def http_json(url, timeout=60):
+WEIGHT_LOCK_SCHEMA = 1
+WEIGHT_LOCK_RELPATH = os.path.join("recipes", "weights.lock.json")
+WEIGHT_MIRROR_CN = "https://ai.omarchy.cn"
+WEIGHT_EXCLUDED_LICENSES = ("minimax",)
+
+
+def _origin(url):
+  parsed = urllib.parse.urlparse(url)
+  scheme = (parsed.scheme or "").lower()
+  port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+  return (scheme, (parsed.hostname or "").lower(), port)
+
+
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+  """Drop Authorization header whenever a redirect changes origin so HF_TOKEN never leaks."""
+
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+    if new_req is not None and _origin(req.full_url) != _origin(new_req.full_url):
+      new_req.remove_header("Authorization")
+    return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler())
+
+
+def _is_hf_url(url):
+  return _origin(url) == ("https", "huggingface.co", 443)
+
+
+def _hf_headers(url, extra=None):
   headers = {"User-Agent": "omarchy-agent-local"}
+  if extra:
+    headers.update(extra)
   token = hf_token()
-  if token and url.startswith("https://huggingface.co/"):
+  if token and _is_hf_url(url):
     headers["Authorization"] = f"Bearer {token}"
-  request = urllib.request.Request(url, headers=headers)
+  return headers
+
+
+def weight_mirror_excluded(license_name):
+  low = (license_name or "").lower()
+  return any(tok in low for tok in WEIGHT_EXCLUDED_LICENSES)
+
+
+def weight_urls(record):
+  hf_url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
+  if machine_region() == "cn" and record.get("sha256") and not weight_mirror_excluded(record.get("license")):
+    return [f"{WEIGHT_MIRROR_CN}/models/sha256/{record['sha256']}", hf_url]
+  return [hf_url]
+
+
+def load_weight_lock(root=None):
+  if root is None:
+    root = os.environ.get("OMARCHY_LOCAL_AI_CATALOG", os.path.dirname(os.path.realpath(__file__)))
+  path = os.path.join(root, WEIGHT_LOCK_RELPATH)
+  if not os.path.isfile(path):
+    return {}
   try:
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with open(path, encoding="utf-8") as handle:
+      data = json.load(handle)
+  except (OSError, ValueError) as error:
+    raise LocalError(f"Weight lock at {path} can't be read: {error}")
+  if not isinstance(data, dict) or data.get("schema") != WEIGHT_LOCK_SCHEMA or not isinstance(data.get("repos"), dict):
+    raise LocalError(f"Weight lock at {path} has unsupported schema")
+  return data["repos"]
+
+
+def http_json(url, timeout=60):
+  request = urllib.request.Request(url, headers=_hf_headers(url))
+  try:
+    with _SAFE_OPENER.open(request, timeout=timeout) as response:
       return json.load(response)
-  except (urllib.error.URLError, TimeoutError, ValueError) as error:
+  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
     raise LocalError(f"Can't read {url}: {error}")
 
 
 def hf_tree(repo, revision, cache):
   key = f"{repo}@{revision}"
   if key not in cache:
-    cache[key] = http_json(f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1")
+    url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1"
+    items = []
+    while url:
+      try:
+        with _SAFE_OPENER.open(urllib.request.Request(url, headers=_hf_headers(url)), timeout=60) as response:
+          page = json.load(response)
+          link = response.headers.get("Link", "")
+      except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
+        raise LocalError(f"Can't read {url}: {error}")
+      if not isinstance(page, list):
+        raise LocalError(f"Unexpected tree response from {url}")
+      items.extend(page)
+      nxt = re.search(r'<([^>]+)>;\s*rel="next"', link)
+      url = urllib.parse.urljoin(url, nxt.group(1)) if nxt else ""
+    cache[key] = items
   return cache[key]
 
 
-def build_artifacts(recipe, tree_cache=None):
-  """Expand a recipe's artifacts against Hugging Face's file list at each pinned revision."""
+def build_artifacts(recipe, tree_cache=None, lock=None, allow_hf=True):
+  """Expand a recipe's artifacts from the signed weight lockfile, falling back to HF tree API."""
   tree_cache = {} if tree_cache is None else tree_cache
+  if lock is None:
+    lock = load_weight_lock()
   files = []
   destinations = {}
   roles = {}
   for artifact in recipe["artifacts"]:
-    tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+    repo_key = f"{artifact['repo']}@{artifact['revision']}"
+    locked = lock.get(repo_key) if repo_key not in tree_cache else None
+    if locked is not None:
+      tree = [{"type": "file", **entry} for entry in locked]
+    elif allow_hf:
+      tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+    else:
+      raise LocalError(f"{artifact['repo']}@{artifact['revision'][:12]} is missing from weights.lock.json; run `omarchy-local-ai lock .`")
     for pattern in artifact["files"]:
       matched = [entry for entry in tree if fnmatch.fnmatchcase(entry["path"], pattern)]
+      if not matched and locked is not None and allow_hf:
+        tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+        matched = [entry for entry in tree if fnmatch.fnmatchcase(entry["path"], pattern)]
       if not matched:
         raise LocalError(f"{artifact['repo']}@{artifact['revision'][:12]} has no file matching {pattern}")
       for entry in matched:
@@ -1881,10 +1971,11 @@ def build_artifacts(recipe, tree_cache=None):
           "size": int(lfs.get("size", entry.get("size", 0))),
           "license": artifact["license"],
         }
-        if lfs.get("oid"):
-          record["sha256"] = lfs["oid"]
-        else:
-          record["git_oid"] = entry["oid"]
+        sha = entry.get("sha256") or lfs.get("oid")
+        if sha:
+          record["sha256"] = sha
+        if entry.get("git_oid") or (not lfs.get("oid") and entry.get("oid")):
+          record["git_oid"] = entry.get("git_oid") or entry["oid"]
         destinations[dest] = record
         files.append(record)
     for role in ROLES:
@@ -1898,9 +1989,9 @@ def build_artifacts(recipe, tree_cache=None):
 
 
 def blob_path(record):
-  if "sha256" in record:
-    return os.path.join(data_dir(), "blobs", "sha256", record["sha256"])
-  return os.path.join(data_dir(), "blobs", "git", record["git_oid"])
+  if "git_oid" in record:
+    return os.path.join(data_dir(), "blobs", "git", record["git_oid"])
+  return os.path.join(data_dir(), "blobs", "sha256", record["sha256"])
 
 
 def _hasher(record):
@@ -1970,8 +2061,8 @@ class Progress:
     """Bytes already on disk from an interrupted download: done, but not part
     of the speed, so every sample moves up with them."""
     with self.lock:
-      self.done += amount
-      self.samples = [(at, done + amount) for at, done in self.samples]
+      self.done = max(0, self.done + amount)
+      self.samples = [(at, max(0, done + amount)) for at, done in self.samples]
     self.publish()
 
   def pulled(self, got, total, skipped=0, extract_done=None, extract_total=None):
@@ -2015,69 +2106,149 @@ class Progress:
     update_installing(self.rid, phase="downloading", done_bytes=int(done), total_bytes=int(total), rate_bytes_s=int(rate))
 
 
+def _valid_content_range(header_val, offset, total_size):
+  if not header_val or total_size <= 0:
+    return False
+  match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", header_val.strip())
+  if not match:
+    return False
+  start, end, size = int(match.group(1)), int(match.group(2)), int(match.group(3))
+  return start == offset and end == total_size - 1 and size == total_size
+
+
+def _promote_part(part, record):
+  target = blob_path(record)
+  ensure_dir(os.path.dirname(target))
+  os.chmod(part, 0o644)
+  os.replace(part, target)
+
+
 def download(record, progress, cancel=None):
   if cancel and cancel.is_set():
     raise _Cancelled()
-  url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
+  urls = weight_urls(record)
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
   part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
-  if os.path.exists(part) and os.path.getsize(part) <= record["size"]:
-    progress.resumed(os.path.getsize(part))
-  for attempt in range(5):
-    if cancel and cancel.is_set():
-      raise _Cancelled()
-    offset = os.path.getsize(part) if os.path.exists(part) else 0
-    if offset > record["size"]:
+  counted = 0
+
+  def reset_part():
+    nonlocal counted
+    if os.path.exists(part):
       os.unlink(part)
-      offset = 0
-    if offset == record["size"]:
-      break
-    headers = {"User-Agent": "omarchy-agent-local"}
-    if offset:
-      headers["Range"] = f"bytes={offset}-"
-    token = hf_token()
-    if token:
-      headers["Authorization"] = f"Bearer {token}"
-    try:
-      with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as response:
-        if offset and response.status != 206:
-          offset = 0
-          mode = "wb"
-        else:
-          mode = "ab" if offset else "wb"
-        with open(part, mode) as handle:
-          while chunk := response.read(2 * 2**20):
-            if cancel and cancel.is_set():
-              raise _Cancelled()
-            handle.write(chunk)
-            progress.add(len(chunk))
-      # http.client ends a body the server cut short as it ends a whole one, so a short file is
-      # a dropped connection: resume it rather than fail its hash and discard what arrived.
-      if os.path.getsize(part) < record["size"]:
-        raise ConnectionError("the connection closed before the file was complete")
-      break
-    except _Cancelled:
-      raise
-    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+    if counted:
+      progress.resumed(-counted)
+      counted = 0
+
+  if os.path.exists(part):
+    part_size = os.path.getsize(part)
+    if part_size > record["size"]:
+      os.unlink(part)
+    elif part_size == record["size"]:
+      if verify_file(part, record):
+        progress.resumed(part_size)
+        _promote_part(part, record)
+        return
+      os.unlink(part)
+    elif part_size > 0:
+      progress.resumed(part_size)
+      counted = part_size
+
+  last_error = None
+  for url_idx, url in enumerate(urls):
+    is_last = url_idx + 1 == len(urls)
+    max_attempts = 5 if is_last else 3
+    source_ok = False
+    for attempt in range(max_attempts):
       if cancel and cancel.is_set():
         raise _Cancelled()
-      if attempt == 4:
-        raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {error}")
-      delay = 3 * (attempt + 1)
+      offset = os.path.getsize(part) if os.path.exists(part) else 0
+      if offset > record["size"]:
+        reset_part()
+        offset = 0
+      if offset == record["size"] and record["size"] > 0:
+        source_ok = True
+        break
+      headers = _hf_headers(url, {"Range": f"bytes={offset}-"} if offset else None)
+      try:
+        with _SAFE_OPENER.open(urllib.request.Request(url, headers=headers), timeout=120) as response:
+          if offset:
+            if response.status == 206:
+              if not _valid_content_range(response.headers.get("Content-Range"), offset, record["size"]):
+                reset_part()
+                raise OSError(f"Invalid Content-Range {response.headers.get('Content-Range')!r} for offset {offset}")
+              mode = "ab"
+            elif response.status == 200:
+              if counted:
+                progress.resumed(-counted)
+                counted = 0
+              mode = "wb"
+            else:
+              reset_part()
+              raise OSError(f"Unexpected HTTP {response.status} for Range resume")
+          else:
+            if response.status != 200:
+              raise OSError(f"Unexpected HTTP {response.status} for full download")
+            mode = "wb"
+          with open(part, mode) as handle:
+            while chunk := response.read(2 * 2**20):
+              if cancel and cancel.is_set():
+                raise _Cancelled()
+              handle.write(chunk)
+              progress.add(len(chunk))
+              counted += len(chunk)
+        got = os.path.getsize(part) if os.path.exists(part) else 0
+        if got < record["size"]:
+          raise OSError(f"Short read ({got} of {record['size']} bytes)")
+        if got > record["size"]:
+          reset_part()
+          raise OSError(f"Oversized read ({got} of {record['size']} bytes)")
+        source_ok = True
+        break
+      except _Cancelled:
+        raise
+      except urllib.error.HTTPError as error:
+        if cancel and cancel.is_set():
+          raise _Cancelled()
+        last_error = error
+        code = error.code
+        error.close()
+        if code == 416 and os.path.exists(part):
+          reset_part()
+          continue
+        if not is_last and code in (403, 404, 410):
+          break
+        if attempt + 1 == max_attempts:
+          break
+      except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as error:
+        if cancel and cancel.is_set():
+          raise _Cancelled()
+        last_error = error
+        if attempt + 1 == max_attempts:
+          break
+      delay = (2 if not is_last else 3) * (attempt + 1)
       if cancel:
         if cancel.wait(delay):
           raise _Cancelled()
       else:
         time.sleep(delay)
-  if cancel and cancel.is_set():
-    raise _Cancelled()
-  if not verify_file(part, record):
-    os.unlink(part)
-    raise LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
-  target = blob_path(record)
-  ensure_dir(os.path.dirname(target))
-  os.chmod(part, 0o644)
-  os.replace(part, target)
+
+    if cancel and cancel.is_set():
+      raise _Cancelled()
+    if source_ok and os.path.exists(part):
+      if verify_file(part, record):
+        _promote_part(part, record)
+        return
+      reset_part()
+      last_error = LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
+    if not is_last:
+      reset_part()
+      host = urllib.parse.urlparse(url).hostname or url
+      next_host = urllib.parse.urlparse(urls[url_idx + 1]).hostname or urls[url_idx + 1]
+      say(f"  mirror {host} failed for {record['path']}, retrying via {next_host}")
+
+  if isinstance(last_error, LocalError):
+    raise last_error
+  raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {last_error}")
 
 
 def adopt_seed(record, seed_dir):
@@ -2118,10 +2289,16 @@ def validate_files(files, roles):
     _safe_relpath(record.get("dest"), f"{where}.dest", errors)
     if not isinstance(record.get("size"), int) or record["size"] < 0:
       errors.append(f"{where}.size: must be a non-negative integer")
+    has_hash = False
     if "sha256" in record:
+      has_hash = True
       if not SHA256_RE.match(str(record["sha256"])):
         errors.append(f"{where}.sha256: must be 64 hex characters")
-    elif not SHA_RE.match(str(record.get("git_oid", ""))):
+    if "git_oid" in record:
+      has_hash = True
+      if not SHA_RE.match(str(record["git_oid"])):
+        errors.append(f"{where}.git_oid: must be 40 hex characters")
+    if not has_hash:
       errors.append(f"{where}: needs sha256 or a 40-hex git_oid")
     dests.add(record.get("dest"))
   if len(dests) != len(files):
@@ -2140,7 +2317,7 @@ def validate_files(files, roles):
 def fileset_id(files):
   digest = hashlib.sha256()
   for record in sorted(files, key=lambda r: r["dest"]):
-    digest.update(f"{record['dest']}\0{record.get('sha256') or record.get('git_oid')}\n".encode())
+    digest.update(f"{record['dest']}\0{record.get('git_oid') or record.get('sha256')}\n".encode())
   return digest.hexdigest()[:16]
 
 
@@ -5430,6 +5607,8 @@ def _start(args, catalog, profile):
   gpu = choose_gpu(profile, manifest["gpu"])
   # Shown as loading from the click on; the memory checks below take seconds.
   clear_error(rid)
+  with contextlib.suppress(FileNotFoundError):
+    os.unlink(stop_requested_path(rid))
   started = time.time()
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
@@ -5443,7 +5622,7 @@ def _start(args, catalog, profile):
     record_error(rid, error.short)
     write_status(catalog, profile)
     raise
-  if stop_requested(rid, int(started * 1000)):
+  if stop_requested(rid, started * 1000):
     write_status(catalog, profile)
     say(f"{rid} was stopped before it finished loading")
     return 1
@@ -5451,7 +5630,7 @@ def _start(args, catalog, profile):
   systemctl("reset-failed", unit_name(rid))
   result = systemctl("start", unit_name(rid))
   remember_last(manifest)
-  if result.returncode != 0 and stop_requested(rid, int(started * 1000)):
+  if result.returncode != 0 and stop_requested(rid, started * 1000):
     write_status(catalog, profile)
     say(f"{rid} was stopped before it finished loading")
     return 1
@@ -5831,9 +6010,21 @@ def cmd_validate(argv):
   errors = catalog.errors()
   if args.online and not errors:
     cache = {}
+    lock = load_weight_lock(args.catalog_dir)
     for rid, recipe in catalog.recipes.items():
       try:
-        build_artifacts(recipe, cache)
+        live_files, _ = build_artifacts(recipe, cache, lock={})
+        if lock:
+          locked_files, _ = build_artifacts(recipe, {}, lock=lock, allow_hf=False)
+          live_by_dest = {f["dest"]: f for f in live_files}
+          locked_by_dest = {f["dest"]: f for f in locked_files}
+          if set(live_by_dest) != set(locked_by_dest):
+            errors.append(f"recipes/{rid}: weights.lock.json file list differs from Hugging Face; run `omarchy-local-ai lock .`")
+          else:
+            for dest, lf in live_by_dest.items():
+              kf = locked_by_dest[dest]
+              if lf["size"] != kf["size"] or (lf.get("sha256") and lf["sha256"] != kf.get("sha256")) or (lf.get("git_oid") and lf["git_oid"] != kf.get("git_oid")) or not kf.get("sha256"):
+                errors.append(f"recipes/{rid}: weights.lock.json stale for {dest}; run `omarchy-local-ai lock .`")
       except LocalError as error:
         errors.append(f"recipes/{rid}: {error}")
       for artifact in recipe["artifacts"]:
@@ -6099,76 +6290,177 @@ def _mirror_get(url, headers=None, timeout=30, max_bytes=None):
     raise LocalError(f"Can't reach {url}: {e}") from None
 
 
+def cmd_lock(argv):
+  parser = argparse.ArgumentParser(prog="omarchy-local-ai lock")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory")
+  args = parser.parse_args(argv)
+  catalog = load_catalog_dir(args.directory)
+  errors = catalog.errors()
+  if errors:
+    raise LocalError("Catalog failed validation:\n  " + "\n  ".join(errors))
+  cache = {}
+  repos = {}
+  non_lfs = []
+  for recipe in catalog.recipes.values():
+    files, _ = build_artifacts(recipe, cache, lock={})
+    for rec in files:
+      rkey = f"{rec['repo']}@{rec['revision']}"
+      entry_map = repos.setdefault(rkey, {})
+      if rec["path"] in entry_map:
+        continue
+      item = {"path": rec["path"], "size": rec["size"]}
+      if rec.get("sha256"):
+        item["sha256"] = rec["sha256"]
+      else:
+        item["git_oid"] = rec["git_oid"]
+        non_lfs.append((rec, item))
+      entry_map[rec["path"]] = item
+
+  def hash_small(pair):
+    rec, item = pair
+    url = f"https://huggingface.co/{rec['repo']}/resolve/{rec['revision']}/{urllib.request.quote(rec['path'])}"
+    try:
+      with _SAFE_OPENER.open(urllib.request.Request(url, headers=_hf_headers(url)), timeout=120) as response:
+        data = response.read()
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+      raise LocalError(f"Can't fetch {url}: {error}")
+    if len(data) != rec["size"]:
+      raise LocalError(f"Size mismatch for {url}: expected {rec['size']}, got {len(data)}")
+    g = hashlib.sha1()
+    g.update(f"blob {len(data)}\0".encode())
+    g.update(data)
+    if g.hexdigest() != rec["git_oid"]:
+      raise LocalError(f"git_oid mismatch for {url}: expected {rec['git_oid']}, got {g.hexdigest()}")
+    item["sha256"] = hashlib.sha256(data).hexdigest()
+
+  if non_lfs:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(non_lfs))) as ex:
+      for fut in [ex.submit(hash_small, pair) for pair in non_lfs]:
+        fut.result()
+
+  out = {
+    "schema": WEIGHT_LOCK_SCHEMA,
+    "repos": {k: [v[p] for p in sorted(v)] for k, v in sorted(repos.items())},
+  }
+  out_path = os.path.join(args.directory, WEIGHT_LOCK_RELPATH)
+  write_atomic(out_path, json.dumps(out, indent=2, sort_keys=True) + "\n")
+  total_files = sum(len(v) for v in out["repos"].values())
+  say(f"Wrote {out_path}: {len(out['repos'])} repo revisions, {total_files} files ({len(non_lfs)} non-LFS hashed)")
+  return 0
+
+
 def cmd_mirror_check(argv):
   parser = argparse.ArgumentParser(prog="omarchy-local-ai mirror-check")
-  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory containing runtimes/*.toml")
-  parser.add_argument("--host", action="append", dest="hosts", help="mirror base URL to verify (repeatable)")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory")
+  parser.add_argument("--host", action="append", dest="hosts", help="image mirror base URL to verify (repeatable)")
+  parser.add_argument("--weights-host", default=WEIGHT_MIRROR_CN, help="China weight mirror base URL to verify")
+  parser.add_argument("--images-only", action="store_true", help="skip weight lockfile verification")
+  parser.add_argument("--weights-only", action="store_true", help="skip container image verification")
   args = parser.parse_args(argv)
-  hosts = args.hosts or ["https://registry.omarchy.org", "https://ai.omarchy.cn"]
-  rt_dir = os.path.join(args.directory, "runtimes")
-  if not os.path.isdir(rt_dir):
-    raise LocalError(f"No runtimes directory at {rt_dir}")
-  refs = []
-  seen = set()
-  for fname in sorted(os.listdir(rt_dir)):
-    if not fname.endswith(".toml"):
-      continue
-    with open(os.path.join(rt_dir, fname), "rb") as handle:
-      rt = tomllib.load(handle)
-    image = rt.get("image", "")
-    if not image.startswith(IMAGE_MIRROR_PREFIX) or "@" not in image:
-      continue
-    name, _, digest = image.rpartition("@")
-    _, _, repo = name.partition("/")
-    if (repo, digest) not in seen:
-      seen.add((repo, digest))
-      refs.append((repo, digest))
-  for host in hosts:
-    base = host.rstrip("/")
-    st, _, _ = _mirror_get(f"{base}/v2/", max_bytes=2)
-    if st != 200:
-      raise LocalError(f"{base}/v2/ returned HTTP {st}")
-    checked_blobs = set()
-    for repo, digest in refs:
-      st, hdrs, raw = _mirror_get(f"{base}/v2/{repo}/manifests/{digest}", headers={"Accept": IMAGE_MANIFESTS})
+  hosts = args.hosts or ["https://registry.omarchy.org", WEIGHT_MIRROR_CN]
+  if not args.weights_only:
+    rt_dir = os.path.join(args.directory, "runtimes")
+    if not os.path.isdir(rt_dir):
+      raise LocalError(f"No runtimes directory at {rt_dir}")
+    refs = []
+    seen = set()
+    for fname in sorted(os.listdir(rt_dir)):
+      if not fname.endswith(".toml"):
+        continue
+      with open(os.path.join(rt_dir, fname), "rb") as handle:
+        rt = tomllib.load(handle)
+      image = rt.get("image", "")
+      if not image.startswith(IMAGE_MIRROR_PREFIX) or "@" not in image:
+        continue
+      name, _, digest = image.rpartition("@")
+      _, _, repo = name.partition("/")
+      if (repo, digest) not in seen:
+        seen.add((repo, digest))
+        refs.append((repo, digest))
+    for host in hosts:
+      base = host.rstrip("/")
+      st, _, _ = _mirror_get(f"{base}/v2/", max_bytes=2)
       if st != 200:
-        raise LocalError(f"{base}/v2/{repo}/manifests/{digest} returned HTTP {st}")
-      ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
-      if ct not in ALLOWED_MANIFEST_TYPES:
-        raise LocalError(f"{base} bad Content-Type {ct!r} for {repo}@{digest}")
-      if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
-        raise LocalError(f"{base} digest mismatch for {repo}@{digest}")
-      manifest = json.loads(raw)
-      sub_manifests = []
-      if "manifests" in manifest:
-        for desc in manifest["manifests"]:
-          plat = desc.get("platform") or {}
-          ann = desc.get("annotations") or {}
-          if plat.get("os") == "unknown" or ann.get("vnd.docker.reference.type") == "attestation-manifest":
+        raise LocalError(f"{base}/v2/ returned HTTP {st}")
+      checked_blobs = {}
+      for repo, digest in refs:
+        st, hdrs, raw = _mirror_get(f"{base}/v2/{repo}/manifests/{digest}", headers={"Accept": IMAGE_MANIFESTS})
+        if st != 200:
+          raise LocalError(f"{base}/v2/{repo}/manifests/{digest} returned HTTP {st}")
+        ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ct not in ALLOWED_MANIFEST_TYPES:
+          raise LocalError(f"{base} bad Content-Type {ct!r} for {repo}@{digest}")
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+          raise LocalError(f"{base} digest mismatch for {repo}@{digest}")
+        manifest = json.loads(raw)
+        sub_manifests = []
+        if "manifests" in manifest:
+          for desc in manifest["manifests"]:
+            plat = desc.get("platform") or {}
+            ann = desc.get("annotations") or {}
+            if plat.get("os") == "unknown" or ann.get("vnd.docker.reference.type") == "attestation-manifest":
+              continue
+            cd = desc["digest"]
+            cst, chdrs, craw = _mirror_get(f"{base}/v2/{repo}/manifests/{cd}", headers={"Accept": IMAGE_MANIFESTS})
+            cct = chdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+            if cst != 200 or cct not in ALLOWED_MANIFEST_TYPES or "sha256:" + hashlib.sha256(craw).hexdigest() != cd:
+              raise LocalError(f"{base} child manifest check failed for {repo}@{cd}")
+            sub_manifests.append(json.loads(craw))
+        else:
+          sub_manifests.append(manifest)
+        for sub in sub_manifests:
+          blobs = []
+          if isinstance(sub.get("config"), dict) and "digest" in sub["config"]:
+            blobs.append((sub["config"]["digest"], int(sub["config"]["size"])))
+          for layer in sub.get("layers", []):
+            blobs.append((layer["digest"], int(layer["size"])))
+          for b_digest, b_size in blobs:
+            checked_blobs.setdefault((repo, b_digest), b_size)
+
+      def check_blob(item):
+        (repo, b_digest), b_size = item
+        bst, bhdrs, bchunk = _mirror_get(f"{base}/v2/{repo}/blobs/{b_digest}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+        cr = bhdrs.get("content-range", "").strip()
+        if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{b_size}":
+          raise LocalError(f"{base} blob check failed for {repo}@{b_digest}: HTTP {bst} Content-Range={cr!r}")
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(checked_blobs)))) as ex:
+        for fut in [ex.submit(check_blob, it) for it in checked_blobs.items()]:
+          fut.result()
+      say(f"Mirror OK: {base} ({len(refs)} manifests, {len(checked_blobs)} blobs)")
+
+  if not args.images_only and (not args.hosts or args.weights_only):
+    lock = load_weight_lock(args.directory)
+    if not lock:
+      if args.weights_only:
+        raise LocalError(f"No weight lockfile at {os.path.join(args.directory, WEIGHT_LOCK_RELPATH)}")
+    else:
+      catalog = load_catalog_dir(args.directory)
+      weights = {}
+      for recipe in catalog.recipes.values():
+        files, _ = build_artifacts(recipe, {}, lock=lock, allow_hf=False)
+        for rec in files:
+          if weight_mirror_excluded(rec.get("license")) or not rec.get("sha256"):
             continue
-          cd = desc["digest"]
-          cst, chdrs, craw = _mirror_get(f"{base}/v2/{repo}/manifests/{cd}", headers={"Accept": IMAGE_MANIFESTS})
-          cct = chdrs.get("content-type", "").split(";", 1)[0].strip().lower()
-          if cst != 200 or cct not in ALLOWED_MANIFEST_TYPES or "sha256:" + hashlib.sha256(craw).hexdigest() != cd:
-            raise LocalError(f"{base} child manifest check failed for {repo}@{cd}")
-          sub_manifests.append(json.loads(craw))
-      else:
-        sub_manifests.append(manifest)
-      for sub in sub_manifests:
-        blobs = []
-        if isinstance(sub.get("config"), dict) and "digest" in sub["config"]:
-          blobs.append((sub["config"]["digest"], int(sub["config"]["size"])))
-        for layer in sub.get("layers", []):
-          blobs.append((layer["digest"], int(layer["size"])))
-        for b_digest, b_size in blobs:
-          if (repo, b_digest) in checked_blobs:
-            continue
-          checked_blobs.add((repo, b_digest))
-          bst, bhdrs, bchunk = _mirror_get(f"{base}/v2/{repo}/blobs/{b_digest}", headers={"Range": "bytes=0-0"}, max_bytes=2)
-          cr = bhdrs.get("content-range", "").strip()
-          if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{b_size}":
-            raise LocalError(f"{base} blob check failed for {repo}@{b_digest}: HTTP {bst} Content-Range={cr!r}")
-    say(f"Mirror OK: {base} ({len(refs)} manifests, {len(checked_blobs)} blobs)")
+          weights.setdefault(rec["sha256"], (rec["size"], f"{rec['repo']}/{rec['path']}"))
+      wbase = args.weights_host.rstrip("/")
+
+      def check_weight(item):
+        sha, (sz, label) = item
+        if sz == 0:
+          st, _, body = _mirror_get(f"{wbase}/models/sha256/{sha}", max_bytes=2)
+          if st != 200 or len(body) != 0:
+            raise LocalError(f"{wbase} empty weight check failed for {label}: HTTP {st}")
+          return
+        bst, bhdrs, bchunk = _mirror_get(f"{wbase}/models/sha256/{sha}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+        cr = bhdrs.get("content-range", "").strip()
+        if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{sz}":
+          raise LocalError(f"{wbase} weight check failed for {label} ({sha[:12]}): HTTP {bst} Content-Range={cr!r}")
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(weights)))) as ex:
+        for fut in [ex.submit(check_weight, it) for it in weights.items()]:
+          fut.result()
+      say(f"Mirror weights OK: {wbase} ({len(weights)} weights)")
   return 0
 
 def cmd_share(argv):
@@ -7287,6 +7579,7 @@ COMMANDS = {
   "refresh": cmd_refresh,
   "dismiss": cmd_dismiss,
   "validate": cmd_validate,
+  "lock": cmd_lock,
   "mirror-check": cmd_mirror_check,
   "overlay": cmd_overlay,
   "link": cmd_link,

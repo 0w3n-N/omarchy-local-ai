@@ -1821,22 +1821,24 @@ cut_record = {"repo": "o/m", "revision": "0" * 40, "path": "m.gguf", "dest": "m.
 cut_part = Path(a.data_dir(), "staging", os.path.basename(a.blob_path(cut_record)) + ".part")
 class Body(io.BytesIO):
   status = 200
+  headers = {}
 asked = []
 def cut_after(limit):
-  def urlopen(request, timeout=None):
+  def opener(request, timeout=None):
     asked.append(request.get_header("Range"))
     start = int(asked[-1].removeprefix("bytes=").rstrip("-")) if asked[-1] else 0
     body = Body(whole[start:start + limit])
     body.status = 206 if asked[-1] else 200
+    body.headers = {"Content-Range": f"bytes {start}-{len(whole) - 1}/{len(whole)}"} if asked[-1] else {}
     return body
-  return urlopen
+  return opener
 quiet = SimpleNamespace(add=lambda amount: None, resumed=lambda amount: None)
 with patch.object(a.time, "sleep"), patch.object(a, "hf_token", return_value=""):
-  with patch.object(a.urllib.request, "urlopen", cut_after(8)):
-    raises("a download cut short on every attempt fails as a download", lambda: a.download(cut_record, quiet), "closed before the file was complete")
+  with patch.object(a._SAFE_OPENER, "open", cut_after(8)):
+    raises("a download cut short on every attempt fails as a download", lambda: a.download(cut_record, quiet), "Short read")
   check("a download that failed short keeps the bytes it has", asked == [None, "bytes=8-", "bytes=16-", "bytes=24-", "bytes=32-"] and cut_part.read_bytes() == whole[:40], repr(asked))
   asked.clear()
-  with patch.object(a.urllib.request, "urlopen", cut_after(12)):
+  with patch.object(a._SAFE_OPENER, "open", cut_after(12)):
     a.download(cut_record, quiet)
 check("a download cut short resumes instead of discarding what arrived", asked == ["bytes=40-", "bytes=52-"] and Path(a.blob_path(cut_record)).read_bytes() == whole, repr(asked))
 
@@ -3039,4 +3041,4 @@ for caddyfile in caddyfiles:
   check(f"{rel} disables admin, auto HTTPS, config persistence and storage cleaning for read-only root",
         needed.issubset(opts), f"missing {sorted(needed - opts)}")
 PY
-python3 -m unittest discover -s "$ROOT/tests" -p "test_mirror_registry.py" -v
+python3 -m unittest discover -s "$ROOT/tests" -p "test_mirror_*.py" -v
