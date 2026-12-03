@@ -824,6 +824,15 @@ with patch.object(a, "meminfo", return_value={"MemTotal": 30 * 2**30, "MemAvaila
         a.start_fit({"variant": big_unified_v}, uma96_profile) == (False, "Not enough memory"))
   raises("check_headroom reports host RAM shortage outside UMA VRAM",
          lambda: a.check_headroom(big_unified_v, uma96_raised), "host RAM outside UMA VRAM")
+  with patch.object(a, "known_models", return_value=["other"]), \
+       patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/other"}), \
+       patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 0}}), \
+       patch.object(a, "held_bytes", return_value=4 * 2**30), \
+       patch.object(a, "stop_unit") as stop, \
+       patch.object(a, "evict_idle_weights"):
+    check("make_room stops a host-RAM holder when UMA VRAM is free but host RAM is short",
+          a.make_room(big_unified_v, uma96_raised, uma96_profile, keep="big")
+          and [c.args[0] for c in stop.call_args_list] == ["other"])
 # Model A running in UMA VRAM (68 GiB used) + 2 GiB host RAM -> 27 GiB UMA free, 20 GiB host free -> 47 GiB available, 49 GiB GPU free.
 (uma96_sysfs / "mem_info_vram_used").write_text(f"{69 * 2**30}\n")
 with patch.object(a, "meminfo", return_value={"MemTotal": 30 * 2**30, "MemAvailable": 20 * 2**30, "MemFree": 10 * 2**30}):

@@ -3141,7 +3141,10 @@ def make_room(variant, gpu, profile, keep):
     peer_avail = gib(pair_python(gpu["peer"], "node()", timeout=10)["ram_available"])
     peer_gap = max(0.0, variant["peak_ram_gib"] + RESERVE_GIB - peer_avail)
   available, gpu_free = free_memory(gpu)
+  uma_free = _uma_vram_free_gib(gpu)
   ram_gap = max(0.0, start_needs_gib(variant) - available)
+  if uma_free > 0:
+    ram_gap = max(ram_gap, _host_ram_need_gib(variant, uma_free) - (available - uma_free))
   gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
   if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
     return False
