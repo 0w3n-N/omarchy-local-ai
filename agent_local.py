@@ -14,6 +14,7 @@ import ctypes
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import ipaddress
 import itertools
 import json
@@ -2358,6 +2359,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "[Container]",
     f"ContainerName={unit_base(rid)}",
     f"Image={runtime['image']}",
+    "Pull=never",
     f"Label=org.omarchy.agent-local.recipe={rid}",
   ]
   if pair:
@@ -2520,9 +2522,12 @@ def stop_unit(rid):
   once: a server mid-load doesn't heed SIGTERM, and a half-loaded model has nothing to save. The
   marker tells the stop hook and the start this was asked for, not a crash or a failed start, and
   systemd's own failed state, from the killed server's exit, is cleared for the same reason."""
+  stop_path = stop_requested_path(rid)
+  write_atomic(stop_path, "")
+  now = time.time()
+  os.utime(stop_path, (now, now))
   if unit_props(rid, "ActiveState").get("ActiveState") != "activating":
     return systemctl("stop", unit_name(rid))
-  write_atomic(stop_requested_path(rid), "")
   systemctl("stop", "--no-block", unit_name(rid))
   subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", "0", unit_base(rid)], capture_output=True)
   result = systemctl("stop", unit_name(rid))
@@ -2663,6 +2668,134 @@ def _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compr
   return min(0.98, 0.5 * layer_frac + 0.5 * write_frac)
 
 
+IMAGE_MIRROR_NAMESPACE = "omacom/omarchy-local-ai"
+IMAGE_MIRROR_PREFIX = f"ghcr.io/{IMAGE_MIRROR_NAMESPACE}/"
+GLOBAL_IMAGE_MIRRORS = ("registry.omarchy.org",)
+CN_IMAGE_MIRRORS = ("ai.omarchy.cn", "registry.omarchy.org")
+ALLOWED_MANIFEST_TYPES = frozenset((
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.v2+json",
+))
+
+
+def machine_region():
+  path = os.environ.get("OMARCHY_REGION_FILE") or "/etc/omarchy/region"
+  return _read(path).strip() or "global"
+
+
+def image_mirrors(image):
+  if not image.startswith(IMAGE_MIRROR_PREFIX):
+    return ()
+  return CN_IMAGE_MIRRORS if machine_region() == "cn" else GLOBAL_IMAGE_MIRRORS
+
+
+def render_registries_override(mirrors):
+  lines = [
+    "[[registry]]",
+    f'prefix = "ghcr.io/{IMAGE_MIRROR_NAMESPACE}"',
+    f'location = "ghcr.io/{IMAGE_MIRROR_NAMESPACE}"',
+  ]
+  for host in mirrors:
+    lines += [
+      "[[registry.mirror]]",
+      f'location = "{host}/{IMAGE_MIRROR_NAMESPACE}"',
+      'pull-from-mirror = "digest-only"',
+    ]
+  return "\n".join(lines) + "\n"
+
+def _pull_image_attempt(image, env, pull_tmp, layers, expected_layers, overlay_dir, existing_overlay, progress, started, cancel):
+  master, slave = pty.openpty()
+  rows = max(200, len(layers) + 20)
+  fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 400, 0, 0))
+  process = subprocess.Popen(["podman", "pull", image], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=env)
+  os.close(slave)
+  done_blobs = set()
+  skipped_blobs = set()
+  skipped_bytes = 0.0
+  seen_tmp = {}
+  best_blob_got = 0.0
+  best_extract_frac = 0.0
+  shown = started
+  pending = ""
+  lines = []
+  eof = False
+  try:
+    while not eof:
+      if cancel and cancel.is_set():
+        break
+      ready, _, _ = select.select([master], [], [], 0.25)
+      if ready:
+        try:
+          chunk = os.read(master, 65536)
+        except OSError:
+          chunk = b""
+        if not chunk:
+          eof = True
+        else:
+          pending += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", chunk.decode("utf-8", "replace"))
+          *complete, pending = re.split(r"[\r\n]", pending)
+          for line in (line.strip() for line in complete):
+            if not line:
+              continue
+            bar = PULL_BAR_RE.search(line)
+            done = PULL_DONE_RE.search(line)
+            if bar:
+              lid = bar.group(1)
+              got = float(bar.group(2)) * PULL_UNITS.get(bar.group(3), 1)
+              tot = float(expected_layers[lid]) if lid in expected_layers else float(bar.group(4)) * PULL_UNITS.get(bar.group(5), 1)
+              prev_got = layers[lid][0] if lid in layers else 0.0
+              layers[lid] = (max(prev_got, min(got, tot)), tot)
+            elif done:
+              lid, status = done.group(1), done.group(2)
+              done_blobs.add(lid)
+              if status == "skipped":
+                skipped_blobs.add(lid)
+              if lid in layers:
+                total = layers[lid][1]
+                layers[lid] = (total, total)
+            elif "Copying blob" not in line:
+              lines.append(line)
+      now = time.time()
+      pty_total = sum(value[1] for value in layers.values())
+      pty_got = sum(value[0] for value in layers.values())
+      skipped_bytes = sum(layers[lid][1] for lid in skipped_blobs if lid in layers)
+      tmp_bytes = _track_dir_bytes(pull_tmp, seen_tmp)
+      blob_got = min(pty_total, max(pty_got, skipped_bytes + tmp_bytes)) if pty_total > 0 else float(tmp_bytes)
+      best_blob_got = max(best_blob_got, blob_got)
+      extract_total = int(pty_total * IMAGE_EXTRACT_WEIGHT)
+      layers_to_extract = max(0, len(layers) - len(skipped_blobs))
+      compressed_to_extract = max(0.0, pty_total - skipped_bytes)
+      extracted_layers = len(_overlay_layer_ids(overlay_dir) - existing_overlay)
+      unpacked_bytes = max(0, _proc_write_bytes(process.pid) - tmp_bytes)
+      if pty_total > 0:
+        if layers_to_extract > 0 and compressed_to_extract > 0:
+          extract_frac = max(best_extract_frac, _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compressed_to_extract))
+        else:
+          extract_frac = 1.0
+        best_extract_frac = extract_frac
+        extract_got = int(extract_total * extract_frac)
+        if progress:
+          progress.pulled(best_blob_got, pty_total, skipped=skipped_bytes, extract_done=extract_got, extract_total=extract_total)
+        if now - shown >= 5:
+          shown = now
+          if best_blob_got < pty_total * 0.995:
+            say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
+          else:
+            say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
+  finally:
+    os.close(master)
+    if cancel and cancel.is_set() and process.poll() is None:
+      process.terminate()
+      try:
+        process.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        process.kill()
+    rc = process.wait()
+  return rc, skipped_bytes, lines
+
+
 def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=None):
   if cancel and cancel.is_set():
     raise _Cancelled()
@@ -2673,7 +2806,6 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=No
   say(f"Pulling the runtime image {image.split('@')[0]}")
   if expected_layers is None:
     expected_layers = expected_image_layers(image)
-  layers = {lid: (0.0, float(size)) for lid, size in expected_layers.items()}
   # Podman only draws byte progress on a terminal, one redrawn bar per layer,
   # which scrolls into a wall of lines in a narrow window. It draws to a
   # pseudo-terminal here instead, and its bars become the one progress line
@@ -2682,106 +2814,48 @@ def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=No
   # private TMPDIR lets us read exact blob bytes as they land (Podman rounds
   # GiB bars to 0.1 GiB), and tracking overlay commits + disk writes keeps the
   # bar moving while layers unpack after the network download finishes.
-  env = {key: value for key, value in os.environ.items() if key not in ("NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID")}
+  base_env = {key: value for key, value in os.environ.items() if key not in ("NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID")}
   overlay_dir = _podman_overlay_dir()
-  existing_overlay = _overlay_layer_ids(overlay_dir)
   staging = ensure_dir(os.path.join(data_dir(), "staging"))
-  with tempfile.TemporaryDirectory(prefix="podman-pull-", dir=staging) as pull_tmp:
-    env["TMPDIR"] = pull_tmp
-    if rid:
-      update_installing(rid, pull_tmp=os.path.basename(pull_tmp))
-    master, slave = pty.openpty()
-    rows = max(200, len(layers) + 20)
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 400, 0, 0))
-    process = subprocess.Popen(["podman", "pull", image], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=env)
-    os.close(slave)
-    done_blobs = set()
-    skipped_blobs = set()
-    skipped_bytes = 0.0
-    seen_tmp = {}
-    best_blob_got = 0.0
-    best_extract_frac = 0.0
-    started = time.time()
-    shown = started
-    pending = ""
-    lines = []
-    eof = False
-    try:
-      while not eof:
-        if cancel and cancel.is_set():
-          break
-        ready, _, _ = select.select([master], [], [], 0.25)
-        if ready:
-          try:
-            chunk = os.read(master, 65536)
-          except OSError:
-            chunk = b""
-          if not chunk:
-            eof = True
-          else:
-            pending += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", chunk.decode("utf-8", "replace"))
-            *complete, pending = re.split(r"[\r\n]", pending)
-            for line in (line.strip() for line in complete):
-              if not line:
-                continue
-              bar = PULL_BAR_RE.search(line)
-              done = PULL_DONE_RE.search(line)
-              if bar:
-                lid = bar.group(1)
-                got = float(bar.group(2)) * PULL_UNITS.get(bar.group(3), 1)
-                tot = float(expected_layers[lid]) if lid in expected_layers else float(bar.group(4)) * PULL_UNITS.get(bar.group(5), 1)
-                prev_got = layers[lid][0] if lid in layers else 0.0
-                layers[lid] = (max(prev_got, min(got, tot)), tot)
-              elif done:
-                lid, status = done.group(1), done.group(2)
-                done_blobs.add(lid)
-                if status == "skipped":
-                  skipped_blobs.add(lid)
-                if lid in layers:
-                  total = layers[lid][1]
-                  layers[lid] = (total, total)
-              elif "Copying blob" not in line:
-                lines.append(line)
-        now = time.time()
-        pty_total = sum(value[1] for value in layers.values())
-        pty_got = sum(value[0] for value in layers.values())
-        skipped_bytes = sum(layers[lid][1] for lid in skipped_blobs if lid in layers)
-        tmp_bytes = _track_dir_bytes(pull_tmp, seen_tmp)
-        blob_got = min(pty_total, max(pty_got, skipped_bytes + tmp_bytes)) if pty_total > 0 else float(tmp_bytes)
-        best_blob_got = max(best_blob_got, blob_got)
-        extract_total = int(pty_total * IMAGE_EXTRACT_WEIGHT)
-        layers_to_extract = max(0, len(layers) - len(skipped_blobs))
-        compressed_to_extract = max(0.0, pty_total - skipped_bytes)
-        extracted_layers = len(_overlay_layer_ids(overlay_dir) - existing_overlay)
-        unpacked_bytes = max(0, _proc_write_bytes(process.pid) - tmp_bytes)
-        if pty_total > 0:
-          if layers_to_extract > 0 and compressed_to_extract > 0:
-            extract_frac = max(best_extract_frac, _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compressed_to_extract))
-          else:
-            extract_frac = 1.0
-          best_extract_frac = extract_frac
-          extract_got = int(extract_total * extract_frac)
-          if progress:
-            progress.pulled(best_blob_got, pty_total, skipped=skipped_bytes, extract_done=extract_got, extract_total=extract_total)
-          if now - shown >= 5:
-            shown = now
-            if best_blob_got < pty_total * 0.995:
-              say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
-            else:
-              say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
-    finally:
-      os.close(master)
-      if cancel and cancel.is_set() and process.poll() is None:
-        process.terminate()
-        try:
-          process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-          process.kill()
-      rc = process.wait()
+  mirrors = image_mirrors(image)
+  # Podman falls back to the next mirror only when the manifest is missing. If a
+  # mirror serves the manifest and then fails on a blob, Podman exits 125 without
+  # trying the next mirror, so step down the chain explicitly.
+  attempts = [mirrors[i:] for i in range(len(mirrors) + 1)]
+  started = time.time()
+  rc = 1
+  skipped_bytes = 0.0
+  lines = []
+  for idx, attempt_mirrors in enumerate(attempts):
+    existing_overlay = _overlay_layer_ids(overlay_dir)
+    layers = {lid: (0.0, float(size)) for lid, size in expected_layers.items()}
+    env = dict(base_env)
+    with tempfile.TemporaryDirectory(prefix="podman-pull-", dir=staging) as pull_tmp:
+      blob_tmp = ensure_dir(os.path.join(pull_tmp, "tmp"))
+      env["TMPDIR"] = blob_tmp
+      if attempt_mirrors:
+        override_path = os.path.join(pull_tmp, "registries.conf")
+        with open(override_path, "w", encoding="utf-8") as handle:
+          handle.write(render_registries_override(attempt_mirrors))
+        env["CONTAINERS_REGISTRIES_CONF_OVERRIDE"] = override_path
+      elif mirrors:
+        env.pop("CONTAINERS_REGISTRIES_CONF_OVERRIDE", None)
       if rid:
-        update_installing(rid, pull_tmp="")
-  if cancel and cancel.is_set():
-    raise _Cancelled()
+        update_installing(rid, pull_tmp=os.path.basename(pull_tmp))
+      try:
+        rc, skipped_bytes, lines = _pull_image_attempt(
+          image, env, blob_tmp, layers, expected_layers, overlay_dir, existing_overlay, progress, started, cancel,
+        )
+      finally:
+        if rid:
+          update_installing(rid, pull_tmp="")
+    if cancel and cancel.is_set():
+      raise _Cancelled()
+    if rc == 0:
+      break
+    if idx + 1 < len(attempts):
+      next_src = attempts[idx + 1][0] if attempts[idx + 1] else "ghcr.io"
+      say(f"  mirror {attempt_mirrors[0]} failed, retrying via {next_src}")
   if rc != 0:
     raise LocalError(f"Can't pull {image}" + ("\n" + "\n".join(lines[-5:]) if lines else ""))
   total = sum(value[1] for value in layers.values())
@@ -4155,6 +4229,8 @@ def repair_unit_hooks(wait=True):
         continue
       fixed = UNIT_HOOK_RE.sub(lambda match: f"{match[1]}{_quote(ENGINE)} {match[2]} ", text)
       fixed = LEGACY_SESSION_ORDER_RE.sub("", fixed)
+      if "\nPull=" not in fixed and "\nImage=" in fixed:
+        fixed = re.sub(r"(\nImage=[^\n]+\n)", r"\1Pull=never\n", fixed, count=1)
       if fixed != text:
         write_atomic(path, fixed if fixed.endswith("\n") else fixed + "\n")
         repaired.append(rid)
@@ -4767,7 +4843,7 @@ def registry_json(url, accept, timeout=15):
       query = urllib.parse.urlencode({key: challenge[key] for key in ("service", "scope") if key in challenge})
       token = http_json(f"{challenge['realm']}?{query}", timeout)
       headers["Authorization"] = f"Bearer {token.get('token') or token.get('access_token')}"
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
       raise LocalError(f"Can't read {url}: {error}")
   raise LocalError(f"Can't read {url}")
 
@@ -4775,18 +4851,31 @@ def registry_json(url, accept, timeout=15):
 IMAGE_MANIFESTS = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 
 
-def image_layers(image):
-  """The compressed layers of a pinned image, by digest, as its registry lists them."""
-  name, _, digest = image.rpartition("@")
-  registry, _, repo = name.partition("/")
-  manifest = registry_json(f"https://{registry}/v2/{repo}/manifests/{digest}", IMAGE_MANIFESTS)
+def _fetch_image_layers_from(host, repo, digest, image):
+  manifest = registry_json(f"https://{host}/v2/{repo}/manifests/{digest}", IMAGE_MANIFESTS)
   if "manifests" in manifest:
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
     entry = next((m for m in manifest["manifests"] if (m.get("platform") or {}).get("architecture") == arch), None)
     if entry is None:
       raise LocalError(f"{image} has no build for {arch}")
-    manifest = registry_json(f"https://{registry}/v2/{repo}/manifests/{entry['digest']}", IMAGE_MANIFESTS)
+    manifest = registry_json(f"https://{host}/v2/{repo}/manifests/{entry['digest']}", IMAGE_MANIFESTS)
   return {layer["digest"]: int(layer["size"]) for layer in manifest.get("layers", [])}
+
+
+def image_layers(image):
+  """The compressed layers of a pinned image, by digest, trying mirrors before ghcr.io."""
+  name, _, digest = image.rpartition("@")
+  registry, _, repo = name.partition("/")
+  hosts = [*image_mirrors(image), registry]
+  last_error = None
+  for host in hosts:
+    try:
+      return _fetch_image_layers_from(host, repo, digest, image)
+    except LocalError as error:
+      if "has no build for" in str(error):
+        raise
+      last_error = error
+  raise last_error
 
 
 def update_download_bytes(manifest, recipe, runtime):
@@ -5348,10 +5437,16 @@ def _start(args, catalog, profile):
     if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, profile, keep=rid):
       write_status(catalog, profile, {rid: "activating"})
     before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
+    if manifest.get("image"):
+      ensure_image(manifest["image"])
   except LocalError as error:
     record_error(rid, error.short)
     write_status(catalog, profile)
     raise
+  if stop_requested(rid, int(started * 1000)):
+    write_status(catalog, profile)
+    say(f"{rid} was stopped before it finished loading")
+    return 1
   before_peer = peer_free_gib(manifest)
   systemctl("reset-failed", unit_name(rid))
   result = systemctl("start", unit_name(rid))
@@ -5985,6 +6080,96 @@ def publish_shares(record, catalog, profile, force=False):
       if force:
         raise
 
+
+
+def _mirror_get(url, headers=None, timeout=30, max_bytes=None):
+  req_headers = {"User-Agent": "omarchy-agent-local"}
+  if headers:
+    req_headers.update(headers)
+  try:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=req_headers), timeout=timeout) as r:
+      data = r.read(max_bytes) if max_bytes is not None else r.read()
+      return r.status, {k.lower(): v for k, v in r.headers.items()}, data
+  except urllib.error.HTTPError as e:
+    body = e.read(512)
+    hdrs = {k.lower(): v for k, v in e.headers.items()}
+    e.close()
+    return e.code, hdrs, body
+  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+    raise LocalError(f"Can't reach {url}: {e}") from None
+
+
+def cmd_mirror_check(argv):
+  parser = argparse.ArgumentParser(prog="omarchy-local-ai mirror-check")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory containing runtimes/*.toml")
+  parser.add_argument("--host", action="append", dest="hosts", help="mirror base URL to verify (repeatable)")
+  args = parser.parse_args(argv)
+  hosts = args.hosts or ["https://registry.omarchy.org", "https://ai.omarchy.cn"]
+  rt_dir = os.path.join(args.directory, "runtimes")
+  if not os.path.isdir(rt_dir):
+    raise LocalError(f"No runtimes directory at {rt_dir}")
+  refs = []
+  seen = set()
+  for fname in sorted(os.listdir(rt_dir)):
+    if not fname.endswith(".toml"):
+      continue
+    with open(os.path.join(rt_dir, fname), "rb") as handle:
+      rt = tomllib.load(handle)
+    image = rt.get("image", "")
+    if not image.startswith(IMAGE_MIRROR_PREFIX) or "@" not in image:
+      continue
+    name, _, digest = image.rpartition("@")
+    _, _, repo = name.partition("/")
+    if (repo, digest) not in seen:
+      seen.add((repo, digest))
+      refs.append((repo, digest))
+  for host in hosts:
+    base = host.rstrip("/")
+    st, _, _ = _mirror_get(f"{base}/v2/", max_bytes=2)
+    if st != 200:
+      raise LocalError(f"{base}/v2/ returned HTTP {st}")
+    checked_blobs = set()
+    for repo, digest in refs:
+      st, hdrs, raw = _mirror_get(f"{base}/v2/{repo}/manifests/{digest}", headers={"Accept": IMAGE_MANIFESTS})
+      if st != 200:
+        raise LocalError(f"{base}/v2/{repo}/manifests/{digest} returned HTTP {st}")
+      ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+      if ct not in ALLOWED_MANIFEST_TYPES:
+        raise LocalError(f"{base} bad Content-Type {ct!r} for {repo}@{digest}")
+      if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+        raise LocalError(f"{base} digest mismatch for {repo}@{digest}")
+      manifest = json.loads(raw)
+      sub_manifests = []
+      if "manifests" in manifest:
+        for desc in manifest["manifests"]:
+          plat = desc.get("platform") or {}
+          ann = desc.get("annotations") or {}
+          if plat.get("os") == "unknown" or ann.get("vnd.docker.reference.type") == "attestation-manifest":
+            continue
+          cd = desc["digest"]
+          cst, chdrs, craw = _mirror_get(f"{base}/v2/{repo}/manifests/{cd}", headers={"Accept": IMAGE_MANIFESTS})
+          cct = chdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+          if cst != 200 or cct not in ALLOWED_MANIFEST_TYPES or "sha256:" + hashlib.sha256(craw).hexdigest() != cd:
+            raise LocalError(f"{base} child manifest check failed for {repo}@{cd}")
+          sub_manifests.append(json.loads(craw))
+      else:
+        sub_manifests.append(manifest)
+      for sub in sub_manifests:
+        blobs = []
+        if isinstance(sub.get("config"), dict) and "digest" in sub["config"]:
+          blobs.append((sub["config"]["digest"], int(sub["config"]["size"])))
+        for layer in sub.get("layers", []):
+          blobs.append((layer["digest"], int(layer["size"])))
+        for b_digest, b_size in blobs:
+          if (repo, b_digest) in checked_blobs:
+            continue
+          checked_blobs.add((repo, b_digest))
+          bst, bhdrs, bchunk = _mirror_get(f"{base}/v2/{repo}/blobs/{b_digest}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+          cr = bhdrs.get("content-range", "").strip()
+          if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{b_size}":
+            raise LocalError(f"{base} blob check failed for {repo}@{b_digest}: HTTP {bst} Content-Range={cr!r}")
+    say(f"Mirror OK: {base} ({len(refs)} manifests, {len(checked_blobs)} blobs)")
+  return 0
 
 def cmd_share(argv):
   parser = argparse.ArgumentParser(prog="omarchy models share", description="Share a model with the other machines on your tailnet")
@@ -7102,6 +7287,7 @@ COMMANDS = {
   "refresh": cmd_refresh,
   "dismiss": cmd_dismiss,
   "validate": cmd_validate,
+  "mirror-check": cmd_mirror_check,
   "overlay": cmd_overlay,
   "link": cmd_link,
   "link-worker": cmd_link_worker,
