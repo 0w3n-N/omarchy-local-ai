@@ -203,7 +203,7 @@ jobs:
       # Gufo's place, it has to refuse no key and a wrong one and pass the right one under any Host (a shared model's
       # requests carry the tailnet name), and serve has to refuse an empty key.
       - name: Check Caddy refuses Gufo requests without the key
-        if: matrix.name == 'gufo'
+        if: matrix.name == 'gufo' || matrix.name == 'gufo-ds41'
         env:
           TAG: ${{ steps.name.outputs.tag }}
         run: |
