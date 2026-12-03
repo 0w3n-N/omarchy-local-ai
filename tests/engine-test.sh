@@ -298,6 +298,15 @@ check("the largest variant stays where no other fits the room, the RAM, or the s
       and roomy({"variant": [dict(full_variant, ctx=65536), dict(offload_variant, ctx=32768)]}, full_variant, 13.6) is full_variant)
 check("a unified GPU, whose desktop shares its RAM by design, is left alone",
       roomy(shared_card, full_variant, 13.6, gpu=found_amd[1], profile=apu_profile) is full_variant)
+with (patch.object(a, "known_models", return_value=["running", "stopping", "idle"]),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {
+        "running": {"ActiveState": "active", "ControlGroup": "/running"},
+        "stopping": {"ActiveState": "deactivating", "ControlGroup": "/stopping"},
+        "idle": {"ActiveState": "inactive", "ControlGroup": ""},
+      }[rid]),
+      patch.object(a, "gpu_held_vram_bytes", side_effect=lambda cg, g: (4 if cg == "/running" else 7) * 2**30)):
+  check("local_held_vram_gib counts VRAM held by both running and deactivating models",
+        a.local_held_vram_gib(card_16) == 11.0)
 
 amd_cg = Path(os.environ["HOME"]) / "amd-cg"
 amd_proc = Path(os.environ["HOME"]) / "amd-proc"
@@ -580,6 +589,19 @@ with patch.object(a.subprocess, "run", side_effect=lambda argv, **_: SimpleNames
   check("_nvidia_compute_vram_bytes passes -i device to isolate per-GPU VRAM",
         a._nvidia_compute_vram_bytes(["123"], device="GPU-1") == 2 * 2**30
         and a._nvidia_compute_vram_bytes(["123"], device="GPU-2") == int(9999 * 2**20))
+amd_dgpu = {"vendor": "amd", "family": "amd-gfx1200", "render_node": "/dev/dri/renderD129", "unified": False, "memory_gib": 16.0, "pdev": "0000:03:00.0"}
+amd_dgpu_profile = {"gpus": [amd_dgpu], "ram_gib": 32}
+with (patch.object(a, "free_memory", return_value=(24.0, 4.0)),
+      patch.object(a, "known_models", return_value=["on_card", "on_other_card"]),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {"ActiveState": "active", "ControlGroup": f"/{rid}"}),
+      patch.object(a, "load_model", return_value={"variant": {"peak_gpu_gib": 10}}),
+      patch.object(a, "drm_held_vram_bytes", side_effect=lambda cg, pdev: (10 * 2**30) if (cg == "/on_card" and pdev == amd_dgpu["pdev"]) else 0),
+      patch.object(a, "held_bytes", return_value=0),
+      patch.object(a, "stop_unit") as stop,
+      patch.object(a, "evict_idle_weights")):
+  check("make_room stops discrete AMD VRAM holders on that card and leaves other cards alone",
+        a.make_room({"peak_ram_gib": 4, "peak_gpu_gib": 10}, amd_dgpu, amd_dgpu_profile, keep="target")
+        and [c.args[0] for c in stop.call_args_list] == ["on_card"])
 
 # A 64 GB Strix Halo whose desktop holds 13 GiB: fit kept its reserve, so start needs only the peak.
 long_ctx = {"ctx": 262144, "peak_ram_gib": 42, "peak_gpu_gib": 40}

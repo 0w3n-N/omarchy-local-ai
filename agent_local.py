@@ -1525,11 +1525,11 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
 
 
 def local_held_vram_gib(gpu):
-  """The VRAM of a discrete card that running local models hold: what stopping them would free."""
+  """The VRAM of a discrete card that running or stopping local models hold: what letting them finish stopping would free."""
   held = 0
   for rid in known_models():
     props = unit_props(rid, "ActiveState", "ControlGroup")
-    if props.get("ActiveState") in ("active", "activating", "reloading") and props.get("ControlGroup"):
+    if props.get("ActiveState") in ("active", "activating", "reloading", "deactivating") and props.get("ControlGroup"):
       held += gpu_held_vram_bytes(props["ControlGroup"], gpu)
   return gib(held)
 
