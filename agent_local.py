@@ -5607,6 +5607,8 @@ def _start(args, catalog, profile):
   gpu = choose_gpu(profile, manifest["gpu"])
   # Shown as loading from the click on; the memory checks below take seconds.
   clear_error(rid)
+  with contextlib.suppress(FileNotFoundError):
+    os.unlink(stop_requested_path(rid))
   started = time.time()
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
@@ -5620,7 +5622,7 @@ def _start(args, catalog, profile):
     record_error(rid, error.short)
     write_status(catalog, profile)
     raise
-  if stop_requested(rid, int(started * 1000)):
+  if stop_requested(rid, started * 1000):
     write_status(catalog, profile)
     say(f"{rid} was stopped before it finished loading")
     return 1
@@ -5628,7 +5630,7 @@ def _start(args, catalog, profile):
   systemctl("reset-failed", unit_name(rid))
   result = systemctl("start", unit_name(rid))
   remember_last(manifest)
-  if result.returncode != 0 and stop_requested(rid, int(started * 1000)):
+  if result.returncode != 0 and stop_requested(rid, started * 1000):
     write_status(catalog, profile)
     say(f"{rid} was stopped before it finished loading")
     return 1
