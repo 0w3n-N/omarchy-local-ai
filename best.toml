@@ -21,8 +21,8 @@ music = ["ace-step-1.5-turbo-acestep"]
 
 # 27B also fits at 128 and 192 GB, but on agent work it is much weaker and slower, so those get
 # Flash Next first with Inkling 2 Mini as the fast secondary option (192 GB inherits from 128 GB).
-# At 64 GB Inkling 2 Mini leads: on Gufo 0.37 it loads in 31.4 GiB with a 256K window and decodes
-# ~5x faster than Qwen3.8 27B on long prompts.
+# At 64 GB Inkling 2 Mini leads: on Gufo 0.39 with DFlash2 and two sessions it loads in 33.6 GiB
+# with a 256K window and decodes ~4x faster than Qwen3.8 27B on long prompts.
 [[class]]
 gpu = "amd-strix-halo"
 ram_class = 128
