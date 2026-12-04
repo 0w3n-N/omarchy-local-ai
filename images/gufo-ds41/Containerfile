@@ -39,16 +39,16 @@ RUN set -euo pipefail \
  && GUFO_BIN=$(readlink -f /gufo-result/bin/gufo) \
  && GUFO_DIR=$(dirname "$(dirname "$GUFO_BIN")") \
  && GUFO_REAL="$GUFO_DIR/bin/.gufo-wrapped" \
- && LD_SO=$(grep -aoE '/nix/store/[^/]+-glibc-[^/]+/lib/ld-linux-x86-64\.so\.2' "$GUFO_REAL" | /tmp/busybox head -n1) \
+ && LD_SO=$(grep -aoE -m1 '/nix/store/[^/]+-glibc-[^/]+/lib/ld-linux-x86-64\.so\.2' "$GUFO_REAL") \
  && GLIBC_DIR=$(dirname "$(dirname "$LD_SO")") \
- && ROCM_RT=$(/tmp/busybox sed -n "s|.*'\(/nix/store/[^']*-rocm-runtime-[^']*\)'.*|\1|p" "$GUFO_BIN" | /tmp/busybox head -n1) \
- && ROCM_CLR=$(for f in /nix/store/*-clr-*/lib/libhiprtc.so; do [ -e "$f" ] && dirname "$(dirname "$f")" && break; done) \
- && BASH_BIN=$(/tmp/busybox head -n1 "$GUFO_BIN" | /tmp/busybox awk '{print $2}') \
+ && ROCM_RT=$(/tmp/busybox sed -n "s|.*'\(/nix/store/[^']*-rocm-runtime-[^']*\)'.*|\1|p; T; q" "$GUFO_BIN") \
+ && ROCM_CLR=$(for f in /nix/store/*-clr-*/lib/libhiprtc.so; do if [ -e "$f" ]; then dirname "$(dirname "$f")"; break; fi; done) \
+ && BASH_BIN=$(/tmp/busybox awk 'NR==1 {print $2; exit}' "$GUFO_BIN") \
  && CURL_BIN=$(for c in /nix/store/*-curl-*-bin/bin/curl; do \
       [ -x "$c" ] || continue; \
       if grep -aqF "$GLIBC_DIR" "$c"; then echo "$c"; break; fi; \
     done) \
- && [ -n "$CURL_BIN" ] || CURL_BIN=$(readlink -f /root/.nix-profile/bin/curl) \
+ && if [ -z "$CURL_BIN" ]; then CURL_BIN=$(readlink -f /root/.nix-profile/bin/curl); fi \
  && mkdir -p /rootfs/bin /rootfs/usr/bin /rootfs/usr/lib /rootfs/etc/ssl/certs /rootfs/tmp /rootfs/home/gufo /rootfs/nix/store \
  && chmod 1777 /rootfs/tmp \
  && copy_path() { \
