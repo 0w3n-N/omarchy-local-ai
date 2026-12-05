@@ -4,6 +4,8 @@ vendor = "qwen"
 architecture = "moe"
 # Screenshots and photos through the checkpoint's vision tower, loaded via --mmproj.
 input = ["text", "image"]
+# Its chat template refuses any other effort (pi's default is medium) with a 400.
+reasoning_efforts = ["low", "high", "xhigh"]
 
 [[hardware]]
 gpu = "nvidia-gb10"

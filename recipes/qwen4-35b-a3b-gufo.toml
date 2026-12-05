@@ -4,6 +4,8 @@ vendor = "qwen"
 architecture = "moe"
 # Screenshots and photos through its vision projector, which loads on first use.
 input = ["text", "image"]
+# Its chat template refuses any other effort (pi's default is medium) with a 400.
+reasoning_efforts = ["low", "high", "xhigh"]
 
 [[hardware]]
 gpu = "amd-strix-halo"
