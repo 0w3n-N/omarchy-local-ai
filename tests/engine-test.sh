@@ -1618,6 +1618,10 @@ with patch.object(a, "known_models", return_value=["alpha", "beta"]), patch.obje
   check("pi's extension lists every model set up at its own port", urls == {"alpha": a.endpoint("alpha"), "beta": a.endpoint("beta")} and urls["alpha"] != urls["beta"], repr(urls))
   check("pi's extension reads the key from its file", provider["apiKey"] == "!cat -- " + shlex.quote(a.key_path()))
   check("pi's extension carries each model's context and input", [(m["contextWindow"], m["input"]) for m in provider["models"]] == [(4096, ["text", "image"]), (8192, ["text"])])
+  check("pi's overlay maps its thinking levels only for a model that lists the efforts its template takes", all("thinkingLevelMap" not in m for m in provider["models"])
+        and a.pi_model({"model": "m", "name": "M", "base_url": "u", "input": ["text"], "ctx": 1, "max_tokens": 1, "reasoning_efforts": ["low", "high", "xhigh"]})["thinkingLevelMap"]
+            == {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
+        and a.pi_thinking_levels(["medium"]) == {"minimal": "medium", "low": "medium", "medium": "medium", "high": "medium"})
   with patch.object(a, "resolve_model", return_value=pi_set_up["beta"]):
     path, overlay_name, overlay_model = a.pi_overlay("beta")
   name, provider = pi_registered(path)
