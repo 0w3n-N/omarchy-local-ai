@@ -123,7 +123,7 @@ music = ["ace-step-1.5-turbo-acestep"]
 
 # On an RTX 5090 Laptop (24 GB VRAM, hybrid display on iGPU leaving ~23.5 GiB free), Inkling 2 Mini
 # UD-Q4_K_XL + BF16 vision + DFlash2 runs fully on GPU at 131K context via CUDA (~23.1 GiB peak VRAM,
-# 97 tok/s short decode, 118 tok/s long decode at 38.6K tokens), alongside CUDA image (FLUX.2 Klein 4B,
+# 113 tok/s short decode, 96 tok/s long decode at 38.6K tokens), alongside CUDA image (FLUX.2 Klein 4B,
 # Z-Image Turbo), video (MiniMax H3 Q4_K_M up to 5 s clips) and music (ACE-Step 1.5 Turbo) models.
 [[class]]
 gpu = "nvidia-rtx5090-laptop"

@@ -1188,6 +1188,8 @@ def validate_pair_runtime(where, runtime, run):
 
 ARCHITECTURES = ("dense", "moe")
 INPUTS = ("text", "image")
+# OpenAI's reasoning efforts, weakest first.
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def validate_recipe(rid, recipe, runtimes, root=None):
@@ -1333,6 +1335,12 @@ def validate_recipe(rid, recipe, runtimes, root=None):
         value = video.get(field, 24 if field == "fps" else None)
         if not isinstance(value, number) or isinstance(value, bool) or value <= 0:
           errors.append(f"{where}.video.{field}: must be a positive number")
+  # The reasoning efforts the model's chat template takes, for one that refuses the rest: an agent
+  # that sends another gets a 400, so the overlays send the nearest one it takes instead.
+  if "reasoning_efforts" in recipe:
+    efforts = recipe["reasoning_efforts"]
+    if kind != "text" or not isinstance(efforts, list) or not efforts or len(set(map(str, efforts))) != len(efforts) or any(effort not in REASONING_EFFORTS for effort in efforts):
+      errors.append(f"{where}.reasoning_efforts: must list some of {', '.join(REASONING_EFFORTS)}, for text models only")
   sampling = recipe.get("sampling", {})
   if not isinstance(sampling, dict):
     errors.append(f"{where}.sampling: must be a table")
@@ -4976,6 +4984,8 @@ def pending_update(manifest, catalog, profile):
       # A pair's workers are started from its manifest's own pair table, not the unit.
       change["settings"] = (runtime.get("pair") != manifest["runtime"].get("pair")
                             or runtime.get("warmup") != manifest["runtime"].get("warmup")
+                            # What the agent overlays are written from, beside the server's own settings.
+                            or recipe.get("reasoning_efforts") != manifest["recipe"].get("reasoning_efforts")
                             or render_container(rid, recipe, dict(runtime, image=manifest["image"]), variant, *setup)
                             != render_container(rid, manifest["recipe"], dict(manifest["runtime"], image=manifest["image"]), manifest["variant"], *setup))
   except (LocalError, KeyError, TypeError):
@@ -7328,12 +7338,27 @@ def local_target(manifest):
     "ctx": manifest["variant"]["ctx"],
     "max_tokens": max_output_tokens(manifest),
     "input": model_inputs(manifest),
+    "reasoning_efforts": manifest["recipe"].get("reasoning_efforts"),
     "file": rid,
   }
 
 
+def pi_thinking_levels(efforts):
+  """pi's thinkingLevelMap for a model whose chat template takes only `efforts`: each of pi's
+  levels sends the nearest effort the template takes, the higher of two as near, so none is
+  refused. pi offers xhigh and max only where mapped, so those are mapped only when taken."""
+  rank = {effort: index for index, effort in enumerate(REASONING_EFFORTS)}
+  taken = sorted((effort for effort in efforts if effort in rank), key=rank.get)
+  if not taken:
+    return None
+  levels = {level: min(taken, key=lambda effort: (abs(rank[effort] - rank[level]), -rank[effort]))
+            for level in ("minimal", "low", "medium", "high")}
+  levels.update({level: level for level in ("xhigh", "max") if level in taken})
+  return levels
+
+
 def pi_model(target):
-  return {
+  model = {
     "type": "chat",
     "id": target["model"],
     "name": target["name"],
@@ -7344,6 +7369,10 @@ def pi_model(target):
     "contextWindow": target["ctx"],
     "maxTokens": target["max_tokens"],
   }
+  levels = pi_thinking_levels(target.get("reasoning_efforts") or [])
+  if levels:
+    model["thinkingLevelMap"] = levels
+  return model
 
 
 def pi_provider_source(header, targets):
