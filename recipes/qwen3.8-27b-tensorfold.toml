@@ -2,6 +2,9 @@ name = "Qwen3.8 27B"
 runtime = "tensorfold"
 vendor = "qwen"
 architecture = "dense"
+# No longer offered: Qwen4 35B-A3B replaces it, decoding a 32K prompt about 1.25 times as fast in half the memory or
+# less. Kept so an existing setup keeps working.
+retired = true
 # Screenshots and photos through the checkpoint's Qwen-VL tower, which --vision loads.
 input = ["text", "image"]
 
