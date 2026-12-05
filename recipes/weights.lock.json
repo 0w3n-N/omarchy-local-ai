@@ -3247,6 +3247,11 @@
     ],
     "unsloth/Qwen4-35B-A3B-GGUF@85a51187d937d87d799be9a10fa30732ee31432c": [
       {
+        "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "sha256": "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",
+        "size": 2006805984
+      },
+      {
         "path": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
         "sha256": "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
         "size": 18288935008
