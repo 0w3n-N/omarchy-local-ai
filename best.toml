@@ -42,9 +42,10 @@ recipes = ["qwen3.8-flash-next-tensorfold", "inkling-2-mini-tensorfold"]
 
 # Inkling 2 Mini leads at 64 GB and fits in 41 GiB with one stream; Qwen4 35B-A3B follows in 36 GiB with the
 # full 262K window. In a blind-judged run of Omarchy's theme, plugin, app and game make tasks on an RTX 5090
-# Laptop, Qwen4 averaged 7.5 of 10 to Inkling 2 Mini's 6.6, a lead that is all one game Inkling left unbuilt.
+# Laptop, Qwen4 averaged 7.5 of 10 to Inkling 2 Mini's 6.6, a lead that is all one game Inkling left unbuilt:
+# without it they tie.
 # All four CUDA image, video and music models fit comfortably at 64 GB too (MiniMax H3 leaves 9.5 GiB free).
-# Nemotron 3.5 Bolt, which scored 4.4 there, is retired.
+# Nemotron 3.5 Bolt, which scored 4.4 in an earlier run, is retired.
 [[class]]
 gpu = "nvidia-gb10"
 ram_class = 64
