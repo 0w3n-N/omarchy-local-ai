@@ -1,0 +1,2 @@
+recipe = "qwen4-35b-a3b-basalt-cuda-x86"
+# placeholder: replaced by tools/bench on the RTX 5090 Laptop

@@ -2490,6 +2490,13 @@
         "size": 989975616
       }
     ],
+    "jesdga/Qwen4-35B-A3B-Basalt@03fa7457eda12655d96f8aa13cfe3b5852ff6f0c": [
+      {
+        "path": "Qwen4-35B-A3B-NVFP4.basalt",
+        "sha256": "40f7b2c0449eef1bc0d4002776a88d307df57a3ed9e11b0bddf198e9a153dee9",
+        "size": 46176601478
+      }
+    ],
     "leejet/FLUX.2-klein-4B-GGUF@3b1f5a9dc3abb32238b053aeb3d823c30afdacbd": [
       {
         "path": "flux-2-klein-4b-Q8_0.gguf",
