@@ -258,7 +258,9 @@ jobs:
             code() { curl -s -o /dev/null -w "%{http_code}" "$@" http://127.0.0.1:8086/health; }
             none=$(code); wrong=$(code -H "Authorization: Bearer wrong"); right=$(code -H "Authorization: Bearer right")
             echo "no key $none, wrong key $wrong, right key $right"
-            [ "$none" = 401 ] && [ "$wrong" = 401 ] && [ "$right" = 200 ]
+            [ "$none" = 401 ]
+            [ "$wrong" = 401 ]
+            [ "$right" = 200 ]
             python3 -c "if True:
               import importlib.machinery, importlib.util, numpy as np
               from pathlib import Path
