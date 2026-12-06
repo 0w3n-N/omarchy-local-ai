@@ -5,9 +5,9 @@
 # basalt-serve hands it the key from BASALT_API_KEY as a file on /tmp; the key covers every route but /health, and
 # basalt-ready is healthy only once the model has loaded. The engine fetches nothing: it reads the pack it is given.
 # The driver's libcuda arrives through CDI; the image carries only cudart and cuBLAS.
-image = "localhost/basalt-cuda-x86@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+image = "localhost/basalt-cuda-x86@sha256:b8466aedb1fb5429fbe12731ef182f7c3547844215661c0d2c98ef9db70b679f"
 tier = "third-party"
-review = "reviews/basalt-cuda-x86-000000000000.toml"
+review = "reviews/basalt-cuda-x86-b8466aedb1fb.toml"
 port = 8080
 command = ["basalt-serve", "--host", "0.0.0.0", "--port", "8080"]
 health = { probe = ["basalt-ready"] }
