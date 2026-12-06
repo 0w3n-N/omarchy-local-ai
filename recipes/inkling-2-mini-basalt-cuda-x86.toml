@@ -3,8 +3,10 @@ runtime = "basalt-cuda-x86"
 vendor = "thinkingmachines"
 architecture = "moe"
 download_gib = 18
-# Screenshots and photos through the checkpoint's vision tower, which the pack carries.
-input = ["text", "image"]
+# Text only for now: the pack carries the vision tower, but on this Basalt every request with an image decodes nothing
+# but "!" from the first token, at every image size, sampling setting and KV type, while Qwen4 describes the same
+# images on the same build. Images come back once Basalt fixes that.
+input = ["text"]
 
 [[hardware]]
 gpu = "nvidia-rtx5090-laptop"
