@@ -59,7 +59,11 @@ MAX_CONNECTIONS = 32
 REQUEST_TIMEOUT_SECONDS = 30
 KOKORO_MAX_TOKENS = 480
 
-_PUNCT_SPLIT_RE = re.compile(r"([;:,.!?—…]+)")
+# Split clause punctuation while keeping numeric punctuation (3.14, 1,000, 10:30) and common abbreviations intact.
+_PUNCT_SPLIT_RE = re.compile(
+  r"((?:[;!?—…]|(?!(?<=\d)[.,:](?=\d))(?!(?<=\b(?:Mr|Ms|Dr|St|Jr|Sr|vs))\.|(?<=\b(?:Mrs|etc))\.|(?<=\bProf)\.)[.,:])+)",
+  re.IGNORECASE,
+)
 _SPACE_RE = re.compile(r"\s+")
 
 OMARCHY_VOICE_PRESETS: dict[str, str] = {
@@ -343,14 +347,15 @@ class SileroVADEngine:
       str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
     )
     self._sr = np.array(STT_SAMPLE_RATE, dtype=np.int64)
-    self._sessions: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+    self._sessions: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
     self._lock = threading.Lock()
 
-  def _get_state_locked(self, session_id: str, reset: bool) -> tuple[np.ndarray, np.ndarray]:
+  def _get_state_locked(self, session_id: str, reset: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if reset or session_id not in self._sessions:
       state = np.zeros((2, 1, 128), dtype=np.float32)
       ctx = np.zeros(VAD_CONTEXT_SAMPLES, dtype=np.float32)
-      self._sessions[session_id] = (state, ctx)
+      pending = np.zeros(0, dtype=np.float32)
+      self._sessions[session_id] = (state, ctx, pending)
       self._sessions.move_to_end(session_id)
       while len(self._sessions) > MAX_VAD_SESSIONS:
         self._sessions.popitem(last=False)
@@ -364,25 +369,25 @@ class SileroVADEngine:
 
   def score(self, samples: np.ndarray, session_id: str = "default", reset: bool = False) -> float:
     with self._lock:
-      state, ctx = self._get_state_locked(session_id, reset=reset)
+      state, ctx, pending = self._get_state_locked(session_id, reset=reset)
       if samples.size == 0:
         return 0.0
+      buf = np.concatenate([pending, samples]) if pending.size > 0 else samples
       max_prob = 0.0
       pos = 0
-      while pos < samples.size:
-        chunk = samples[pos : pos + VAD_FRAME_SAMPLES]
+      # Only score complete 512-sample frames; buffer trailing samples for the next request
+      # instead of injecting artificial silence into the recurrent LSTM state.
+      while pos + VAD_FRAME_SAMPLES <= buf.size:
+        chunk = buf[pos : pos + VAD_FRAME_SAMPLES]
         pos += VAD_FRAME_SAMPLES
-        if chunk.size < VAD_FRAME_SAMPLES:
-          padded = np.zeros(VAD_FRAME_SAMPLES, dtype=np.float32)
-          padded[: chunk.size] = chunk
-          chunk = padded
         inp = np.concatenate([ctx, chunk])[None, :].astype(np.float32)
         out, state = self._session.run(None, {"input": inp, "state": state, "sr": self._sr})
         ctx = chunk[-VAD_CONTEXT_SAMPLES:].copy()
         prob = float(np.asarray(out).reshape(-1)[0])
         if prob > max_prob:
           max_prob = prob
-      self._sessions[session_id] = (state, ctx)
+      tail = buf[pos:].copy() if pos < buf.size else np.zeros(0, dtype=np.float32)
+      self._sessions[session_id] = (state, ctx, tail)
       return max(0.0, min(1.0, max_prob))
 
 

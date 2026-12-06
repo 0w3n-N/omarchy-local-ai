@@ -174,10 +174,14 @@ def _req(port: int, method: str, path: str, body: bytes = b"", headers: dict[str
 def main() -> None:
   m = _load_voice_server()
 
-  # 1. Audio helpers & espeak-ng inline punctuation
+  # 1. Audio helpers & espeak-ng inline punctuation (preserving numbers & abbreviations)
   ipa = m.phonemize_with_espeak("Hello, how are you? Goodbye.")
   assert "," in ipa and "?" in ipa and ipa.index(",") < ipa.index("?") < ipa.rindex("."), repr(ipa)
   assert not ipa.endswith(",?."), repr(ipa)
+  ipa_num = m.phonemize_with_espeak("Pi is 3.14, 1,000 items at 10:30, Dr. Smith.")
+  assert ipa_num.endswith(".") and "," in ipa_num, repr(ipa_num)
+  # Decimal, thousands separator, time colon, and Dr. must NOT be split into separate clauses.
+  assert ipa_num.count(".") == 1 and ipa_num.count(",") == 2 and ":" not in ipa_num, repr(ipa_num)
   fb = m.whisper_mel_filterbank()
   mel_empty = m.compute_whisper_log_mel(np.zeros(0, dtype=np.float32), fb)
   mel_tone = m.compute_whisper_log_mel(np.sin(np.linspace(0, 20, 1600, dtype=np.float32)), fb)
@@ -199,6 +203,11 @@ def main() -> None:
     engine = m.VoiceEngine(models_dir, threads=1, alias="parakeet-kokoro-voice")
     assert engine.vad is not None and engine.turn is not None and engine.tts is not None
     assert engine.vad.score(np.zeros(0, dtype=np.float32)) == 0.0
+    # Short 20ms (320-sample) frames buffer until a full 512-sample frame arrives (no zero-padding).
+    short = np.full(320, 0.1, dtype=np.float32)
+    assert engine.vad.score(short, session_id="short-frames") == 0.0
+    assert engine.vad.score(short, session_id="short-frames") == 0.75
+    engine.vad.reset("short-frames")
 
     class StubSTT:
       def transcribe(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
