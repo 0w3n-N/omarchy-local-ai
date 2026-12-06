@@ -2706,13 +2706,16 @@ def stop_unit(rid):
   ending isn't taken for a crash to restart, then the container is removed as ExecStop would, at
   once: a server mid-load doesn't heed SIGTERM, and a half-loaded model has nothing to save. The
   marker tells the stop hook and the start this was asked for, not a crash or a failed start, and
-  systemd's own failed state, from the killed server's exit, is cleared for the same reason."""
+  systemd's own failed state is cleared for the same reason: a server slower to exit than the stop
+  timeout is killed, and the unit would otherwise read as stopped unexpectedly."""
   stop_path = stop_requested_path(rid)
   write_atomic(stop_path, "")
   now = time.time()
   os.utime(stop_path, (now, now))
   if unit_props(rid, "ActiveState").get("ActiveState") != "activating":
-    return systemctl("stop", unit_name(rid))
+    result = systemctl("stop", unit_name(rid))
+    systemctl("reset-failed", unit_name(rid))
+    return result
   systemctl("stop", "--no-block", unit_name(rid))
   subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", "0", unit_base(rid)], capture_output=True)
   result = systemctl("stop", unit_name(rid))
