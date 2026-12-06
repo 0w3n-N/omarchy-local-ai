@@ -37,8 +37,8 @@ default) `/v1/models` advertises the recipe ID; for stable-diffusion.cpp's sd-se
 for acestep.cpp's ace-server (`api = "acestep"`), which loads a model only when asked for a
 song, `/props` lists every model a song takes; for Stable Audio 3's sa3-server (`api = "sa3"`),
 `/props` likewise lists its DiT, decoder, text encoder and tokenizer; for voice servers
-(`api = "voice"`), `/props` lists its speech-to-text (`stt`) and text-to-speech (`tts`) models
-(and optionally `vad` and `turn`).
+(`api = "voice"`), `/props` lists all four required model parts: speech-to-text (`stt`),
+text-to-speech (`tts`), voice activity detection (`vad`) and turn detection (`turn`).
 A failed activation stops
 the new unit and restores that recipe's previous unit and running state.
 

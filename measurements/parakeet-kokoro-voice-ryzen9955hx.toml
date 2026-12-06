@@ -1,8 +1,8 @@
 recipe = "parakeet-kokoro-voice"
-measured_at = "2026-12-05"
-image = "ghcr.io/omacom/omarchy-local-ai/voice-lite@sha256:2fa1b63a750f379094c0e868c8f1846fc4fe78839be9277874b3c691f2e16466"
-load_seconds = 1.9
-method = "round-trip Kokoro-82M TTS (4.72s clip) -> Parakeet TDT 0.6B v3 INT8 STT -> Silero VAD v5 (50 keep-alive frames) -> Smart Turn v3.2 through the containerised voice-server on CPU via omarchy-local-ai Quadlet unit"
+measured_at = "2026-12-06"
+image = "ghcr.io/omacom/omarchy-local-ai/voice-lite@sha256:dc0bbebb8f1157358f17bd8fd61e7bb8918b6a4f354127b015bd29b30b852477"
+load_seconds = 2.1
+method = "round-trip Kokoro-82M TTS (5.88s clip) -> Parakeet TDT 0.6B v3 INT8 STT -> Silero VAD v5 (50 keep-alive frames) -> Smart Turn v3.2 through the published multi-arch voice-lite container on CPU"
 
 [machine]
 platform = "x86"
@@ -13,16 +13,16 @@ kernel = "7.2.15-5-omarchy"
 cpu = "AMD Ryzen 9 9955HX 16-Core Processor"
 
 [memory]
-observed_at_load_gib = 1.4
-peak_ram_gib = 1.6
+observed_at_load_gib = 1.1
+peak_ram_gib = 1.5
 total_gib = 91.98
 peak_gpu_gib = 0.0
 
 [voice]
-stt_ms = 118.4
-tts_rtf = 0.106
+stt_ms = 164.7
+tts_rtf = 0.111
 vad_ms = 0.22
-turn_ms = 31.7
+turn_ms = 34.6
 
 [[artifacts]]
 repo = "onnx-community/silero-vad"
