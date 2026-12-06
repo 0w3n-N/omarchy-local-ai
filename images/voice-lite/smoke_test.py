@@ -4,20 +4,26 @@
 from __future__ import annotations
 
 import http.client
-import http.server
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import threading
 
 import numpy as np
 
 
+def _voice_server_path() -> Path:
+  installed = Path("/usr/bin/voice-server")
+  return installed if installed.is_file() else Path(__file__).with_name("voice-server")
+
+
 def _load_voice_server():
-  loader = importlib.machinery.SourceFileLoader("voice_server", "/usr/bin/voice-server")
+  loader = importlib.machinery.SourceFileLoader("voice_server", str(_voice_server_path()))
   spec = importlib.util.spec_from_loader("voice_server", loader)
   assert spec is not None
   mod = importlib.util.module_from_spec(spec)
@@ -105,8 +111,8 @@ def _onnx_model(
 
 
 def _write_smoke_models(root: Path) -> None:
-  # 1. Silero VAD v5 shape contract: input [1, 576] f32, state [2, 1, 128] f32, sr [] int64 -> output [1, 1], stateN [2, 1, 128]
-  vad_dir = root / "vad" / "onnx"
+  # 1. Silero VAD v5 shape contract (at onnx/model.onnx, matching the real recipe layout)
+  vad_dir = root / "onnx"
   vad_dir.mkdir(parents=True)
   vad_prob = _node("Constant", [], ["output"], _field_bytes(5, _const_attr(_tensor_f32("p", [1, 1], [0.75]))))
   vad_state = _node("Identity", ["state"], ["stateN"])
@@ -154,7 +160,7 @@ def _write_smoke_models(root: Path) -> None:
   )
   voices = np.full((3, 510, 256), 0.1, dtype=np.float32)
   voices.tofile(tts_dir / "voices.bin")
-  vocab_chars = list("abcdefghijklmnopqrstuvwxyzəɪɛæɑɔʊʌɜːˈˌˌ .,?!;:-θðʃʒŋɹɾʔ")
+  vocab_chars = list("abcdefghijklmnopqrstuvwxyzəɪɛæɑɔʊʌɜːˈˌ .,?!;:-θðʃʒŋɹɾʔ")
   (tts_dir / "tokens.txt").write_text(
     "\n".join(f"{ch} {idx + 1}" for idx, ch in enumerate(vocab_chars)) + "\n",
     encoding="utf-8",
@@ -184,9 +190,13 @@ def main() -> None:
   assert ipa_num.count(".") == 1 and ipa_num.count(",") == 2 and ":" not in ipa_num, repr(ipa_num)
   fb = m.whisper_mel_filterbank()
   mel_empty = m.compute_whisper_log_mel(np.zeros(0, dtype=np.float32), fb)
-  mel_tone = m.compute_whisper_log_mel(np.sin(np.linspace(0, 20, 1600, dtype=np.float32)), fb)
+  tone = np.sin(np.linspace(0, 20, 1600, dtype=np.float32))
+  mel_tone = m.compute_whisper_log_mel(tone, fb)
+  mel_quiet = m.compute_whisper_log_mel(tone * 0.1, fb)
   assert mel_empty.shape == (1, 80, 800) and np.all(np.isfinite(mel_empty))
   assert mel_tone.shape == (1, 80, 800) and np.all(np.isfinite(mel_tone))
+  # Zero-mean unit-variance waveform normalization makes Whisper log-mel invariant to overall gain.
+  assert np.allclose(mel_tone, mel_quiet, atol=1e-3)
   wav48 = m.pcm_s16_to_wav(b"\x00\x01" * 480, 48000)
   s48, r48 = m.decode_audio_payload(wav48)
   assert r48 == 48000 and m._resample_linear(s48, r48, 16000).size == 160
@@ -196,17 +206,17 @@ def main() -> None:
     models_dir = Path(td)
     _write_smoke_models(models_dir)
     found = m.discover_models(models_dir)
-    assert found["vad"] == ["vad/onnx/model.onnx"], found
+    assert found["vad"] == ["onnx/model.onnx"], found
     assert found["turn"] == ["smart-turn-v3.2-cpu.onnx"], found
     assert found["tts"] == ["kokoro/model.onnx", "kokoro/voices.bin", "kokoro/tokens.txt"], found
 
     engine = m.VoiceEngine(models_dir, threads=1, alias="parakeet-kokoro-voice")
     assert engine.vad is not None and engine.turn is not None and engine.tts is not None
-    assert engine.vad.score(np.zeros(0, dtype=np.float32)) == 0.0
+    assert engine.vad.score(np.zeros(0, dtype=np.float32)) == (0.0, False)
     # Short 20ms (320-sample) frames buffer until a full 512-sample frame arrives (no zero-padding).
     short = np.full(320, 0.1, dtype=np.float32)
-    assert engine.vad.score(short, session_id="short-frames") == 0.0
-    assert engine.vad.score(short, session_id="short-frames") == 0.75
+    assert engine.vad.score(short, session_id="short-frames") == (0.0, True)
+    assert engine.vad.score(short, session_id="short-frames") == (0.75, False)
     engine.vad.reset("short-frames")
 
     class StubSTT:
@@ -215,7 +225,7 @@ def main() -> None:
 
     engine.stt = StubSTT()
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), m.make_handler(engine, "secret-key"))
+    srv = m.VoiceHTTPServer(("127.0.0.1", 0), m.make_handler(engine, "secret-key"))
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -223,15 +233,29 @@ def main() -> None:
     try:
       st, _, _ = _req(port, "GET", "/health")
       assert st == 401
+      # Fast-path --health-check CLI probe reads VOICE_API_KEY from env (never argv).
+      hc_cmd = [str(_voice_server_path()), "--health-check", f"http://127.0.0.1:{port}/health"]
+      assert subprocess.run(hc_cmd, env={**os.environ, "VOICE_API_KEY": "wrong"}).returncode != 0
+      assert subprocess.run(hc_cmd, env={**os.environ, "VOICE_API_KEY": "secret-key"}).returncode == 0
       st, _, body = _req(port, "GET", "/props", headers=auth)
       assert st == 200 and json.loads(body)["voices"] == ["af_heart", "am_michael", "bf_emma"]
 
-      # /v1/audio/vad: valid frame + reset + oversized check
+      # /v1/audio/vad: valid frame + buffered short frame (pending) + reset + oversized check
       pcm512 = b"\x00\x04" * 512
       st, _, body = _req(port, "POST", "/v1/audio/vad", body=pcm512, headers={**auth, "X-Voice-Session": "s1"})
-      assert st == 200 and json.loads(body)["speech"] is True and json.loads(body)["prob"] == 0.75
+      parsed = json.loads(body)
+      assert st == 200 and parsed["speech"] is True and parsed["prob"] == 0.75 and parsed["pending"] is False
+      st, _, body = _req(port, "POST", "/v1/audio/vad", body=b"\x00\x04" * 320, headers={**auth, "X-Voice-Session": "s2"})
+      parsed = json.loads(body)
+      assert st == 200 and parsed["speech"] is False and parsed["pending"] is True
       st, _, body = _req(port, "POST", "/v1/audio/vad?reset=1", body=b"", headers={**auth, "X-Voice-Session": "s1"})
-      assert st == 200 and json.loads(body)["prob"] == 0.0
+      assert st == 200 and json.loads(body)["prob"] == 0.0 and json.loads(body)["pending"] is False
+      st, _, _ = _req(
+        port, "POST", "/v1/audio/vad",
+        body=b"\x00" * (m.MAX_VAD_AUDIO_BYTES + 2),
+        headers={**auth, "X-Voice-Session": "s1"},
+      )
+      assert st == 400
 
       # /v1/audio/turn: empty rejected, 16k PCM & 48k WAV accepted
       st, _, _ = _req(port, "POST", "/v1/audio/turn", body=b"", headers=auth)

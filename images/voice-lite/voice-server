@@ -14,11 +14,61 @@ Routes:
   GET  /v1/models               -> OpenAI-compatible model listing
   POST /v1/audio/transcriptions -> OpenAI multipart/form-data WAV or raw 16 kHz s16le PCM
   POST /v1/audio/speech         -> OpenAI JSON {"input","voice","speed","response_format"}
-  POST /v1/audio/vad            -> raw 16 kHz s16le PCM frame(s) -> {"prob", "speech"}
+  POST /v1/audio/vad            -> raw 16 kHz s16le PCM frame(s) -> {"prob", "speech", "pending"}
   POST /v1/audio/turn           -> raw 16 kHz s16le PCM audio -> {"complete", "probability"}
 """
 
 from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+
+def _run_health_check(argv: list[str]) -> int:
+  """Probe /health using VOICE_API_KEY from env (or --api-key-file) without leaking it in argv."""
+  import http.client
+  import urllib.parse
+
+  url = "http://127.0.0.1:8086/health"
+  key_file = ""
+  i = 0
+  while i < len(argv):
+    arg = argv[i]
+    if arg == "--api-key-file" and i + 1 < len(argv):
+      key_file = argv[i + 1]
+      i += 2
+    elif not arg.startswith("-"):
+      url = arg
+      i += 1
+    else:
+      return 2
+  try:
+    key = Path(key_file).read_text(encoding="utf-8").strip() if key_file else os.environ.get("VOICE_API_KEY", "").strip()
+  except OSError:
+    return 1
+  if not key:
+    return 1
+  parsed = urllib.parse.urlsplit(url)
+  host = parsed.hostname or "127.0.0.1"
+  port = parsed.port or 8086
+  path = parsed.path or "/health"
+  if parsed.query:
+    path = f"{path}?{parsed.query}"
+  conn = http.client.HTTPConnection(host, port, timeout=5)
+  try:
+    conn.request("GET", path, headers={"Authorization": f"Bearer {key}"})
+    resp = conn.getresponse()
+    resp.read()
+    return 0 if resp.status == 200 else 1
+  except OSError:
+    return 1
+  finally:
+    conn.close()
+
+
+if __name__ == "__main__" and len(sys.argv) >= 2 and sys.argv[1] == "--health-check":
+  sys.exit(_run_health_check(sys.argv[2:]))
 
 import argparse
 from collections import OrderedDict
@@ -27,12 +77,9 @@ import http.server
 import io
 import json
 import math
-import os
-from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 import threading
 import time
 import urllib.parse
@@ -56,6 +103,8 @@ MAX_TURN_AUDIO_BYTES = 512 * 1024
 MAX_TEXT_CHARS = 8192
 MAX_VAD_SESSIONS = 16
 MAX_CONNECTIONS = 32
+MAX_INFERENCE_CONCURRENCY = 8
+HEADER_TIMEOUT_SECONDS = 5
 REQUEST_TIMEOUT_SECONDS = 30
 KOKORO_MAX_TOKENS = 480
 
@@ -179,8 +228,6 @@ def decode_audio_payload(data: bytes, default_rate: int = STT_SAMPLE_RATE) -> tu
     if channels > 1:
       usable = (arr.size // channels) * channels
       arr = arr[:usable].reshape(-1, channels).mean(axis=1)
-    if arr.size > rate * MAX_AUDIO_SECONDS:
-      raise ValueError(f"audio exceeds {MAX_AUDIO_SECONDS}s limit")
     return arr, rate
   if not (MIN_AUDIO_RATE <= default_rate <= MAX_AUDIO_RATE):
     raise ValueError(f"unsupported sample rate: {default_rate} Hz (expected {MIN_AUDIO_RATE}-{MAX_AUDIO_RATE})")
@@ -253,7 +300,7 @@ def phonemize_with_espeak(text: str, espeak_voice: str = "en-us") -> str:
   for i, part in enumerate(parts):
     if i % 2 == 0:
       if part.strip():
-        ipa = ipa_lines[span_idx] if span_idx < len(ipa_lines) else ""
+        ipa = ipa_lines[span_idx]
         span_idx += 1
         if ipa:
           out.append(ipa)
@@ -267,24 +314,22 @@ def phonemize_with_espeak(text: str, espeak_voice: str = "en-us") -> str:
   return " ".join(out)
 
 
+_SLANEY_F_SP = 200.0 / 3.0
+_SLANEY_MIN_LOG_HZ = 1000.0
+_SLANEY_MIN_LOG_MEL = _SLANEY_MIN_LOG_HZ / _SLANEY_F_SP
+_SLANEY_LOGSTEP = math.log(6.4) / 27.0
+
+
 def _hz_to_mel_slaney(freq: float) -> float:
-  f_sp = 200.0 / 3.0
-  min_log_hz = 1000.0
-  min_log_mel = min_log_hz / f_sp
-  logstep = math.log(6.4) / 27.0
-  if freq >= min_log_hz:
-    return min_log_mel + math.log(freq / min_log_hz) / logstep
-  return freq / f_sp
+  if freq >= _SLANEY_MIN_LOG_HZ:
+    return _SLANEY_MIN_LOG_MEL + math.log(freq / _SLANEY_MIN_LOG_HZ) / _SLANEY_LOGSTEP
+  return freq / _SLANEY_F_SP
 
 
 def _mel_to_hz_slaney(mel: float) -> float:
-  f_sp = 200.0 / 3.0
-  min_log_hz = 1000.0
-  min_log_mel = min_log_hz / f_sp
-  logstep = math.log(6.4) / 27.0
-  if mel >= min_log_mel:
-    return min_log_hz * math.exp(logstep * (mel - min_log_mel))
-  return f_sp * mel
+  if mel >= _SLANEY_MIN_LOG_MEL:
+    return _SLANEY_MIN_LOG_HZ * math.exp(_SLANEY_LOGSTEP * (mel - _SLANEY_MIN_LOG_MEL))
+  return _SLANEY_F_SP * mel
 
 
 def whisper_mel_filterbank(n_fft: int = 400, n_mels: int = 80, sample_rate: int = 16000) -> np.ndarray:
@@ -319,6 +364,8 @@ def compute_whisper_log_mel(
     if arr.shape[0] > 0:
       padded[-arr.shape[0] :] = arr
     arr = padded
+  # Match transformers.WhisperFeatureExtractor(do_normalize=True) used by Smart Turn v3.2.
+  arr = (arr - arr.mean()) / np.sqrt(arr.var() + 1e-7)
   pad = n_fft // 2
   padded_sig = np.pad(arr, (pad, pad), mode="reflect")
   n_frames = 1 + (padded_sig.shape[0] - n_fft) // hop_length
@@ -367,11 +414,11 @@ class SileroVADEngine:
     with self._lock:
       self._get_state_locked(session_id, reset=True)
 
-  def score(self, samples: np.ndarray, session_id: str = "default", reset: bool = False) -> float:
+  def score(self, samples: np.ndarray, session_id: str = "default", reset: bool = False) -> tuple[float, bool]:
     with self._lock:
       state, ctx, pending = self._get_state_locked(session_id, reset=reset)
       if samples.size == 0:
-        return 0.0
+        return 0.0, False
       buf = np.concatenate([pending, samples]) if pending.size > 0 else samples
       max_prob = 0.0
       pos = 0
@@ -388,7 +435,9 @@ class SileroVADEngine:
           max_prob = prob
       tail = buf[pos:].copy() if pos < buf.size else np.zeros(0, dtype=np.float32)
       self._sessions[session_id] = (state, ctx, tail)
-      return max(0.0, min(1.0, max_prob))
+      if pos == 0:
+        return 0.0, True
+      return max(0.0, min(1.0, max_prob)), False
 
 
 class SmartTurnEngine:
@@ -398,7 +447,6 @@ class SmartTurnEngine:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
-    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     self._session = ort.InferenceSession(
       str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
     )
@@ -530,27 +578,20 @@ class ParakeetSTTEngine:
     )
     self._lock = threading.Lock()
 
-  def _decode(self, samples: np.ndarray, sample_rate: int, pad_secs: float) -> str:
-    if pad_secs > 0:
-      pad = np.zeros(int(sample_rate * pad_secs), dtype=np.float32)
-      audio = np.concatenate([pad, samples, pad])
-    else:
-      audio = samples
-    stream = self._recognizer.create_stream()
-    stream.accept_waveform(sample_rate, audio)
-    self._recognizer.decode_stream(stream)
-    return str(stream.result.text).strip()
-
   def transcribe(self, samples: np.ndarray, sample_rate: int = STT_SAMPLE_RATE) -> str:
     if samples.size == 0:
       return ""
+    pad = np.zeros(int(sample_rate * 0.40), dtype=np.float32)
+    audio = np.concatenate([pad, samples, pad])
     with self._lock:
-      return self._decode(samples, sample_rate, pad_secs=0.40)
+      stream = self._recognizer.create_stream()
+      stream.accept_waveform(sample_rate, audio)
+      self._recognizer.decode_stream(stream)
+      return str(stream.result.text).strip()
 
 
 class VoiceEngine:
   def __init__(self, models_dir: Path, threads: int, alias: str) -> None:
-    self.models_dir = models_dir
     self.threads = threads
     self.alias = alias
     self.models = discover_models(models_dir)
@@ -587,11 +628,12 @@ class VoiceEngine:
 
 def make_handler(engine: VoiceEngine, api_key: str):
   expected = f"Bearer {api_key}".encode("utf-8")
+  inference_slots = threading.BoundedSemaphore(MAX_INFERENCE_CONCURRENCY)
 
   class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
-    timeout = REQUEST_TIMEOUT_SECONDS
+    timeout = HEADER_TIMEOUT_SECONDS
 
     def log_message(self, fmt, *args):
       pass
@@ -627,7 +669,26 @@ def make_handler(engine: VoiceEngine, api_key: str):
         return None
       if length == 0:
         return b""
-      return self.rfile.read(length)
+      deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+      chunks: list[bytes] = []
+      remaining = length
+      try:
+        while remaining > 0:
+          left = deadline - time.monotonic()
+          if left <= 0:
+            raise TimeoutError("request body deadline exceeded")
+          self.connection.settimeout(min(left, HEADER_TIMEOUT_SECONDS))
+          chunk = self.rfile.read(min(remaining, 65536))
+          if not chunk:
+            return None
+          chunks.append(chunk)
+          remaining -= len(chunk)
+      finally:
+        try:
+          self.connection.settimeout(HEADER_TIMEOUT_SECONDS)
+        except OSError:
+          pass
+      return b"".join(chunks)
 
     def do_GET(self):
       if not self._authorized():
@@ -647,7 +708,18 @@ def make_handler(engine: VoiceEngine, api_key: str):
       parsed = urllib.parse.urlsplit(self.path)
       path = parsed.path
       query = urllib.parse.parse_qs(parsed.query)
+      if path not in ("/v1/audio/transcriptions", "/v1/audio/speech", "/v1/audio/vad", "/v1/audio/turn"):
+        return self._send_json(404, {"error": "not found"})
+      if not inference_slots.acquire(blocking=False):
+        return self._send_json(503, {"error": "server busy"})
+      try:
+        self._handle_inference_post(path, query)
+      except TimeoutError:
+        self._send_json(408, {"error": "request timeout"})
+      finally:
+        inference_slots.release()
 
+    def _handle_inference_post(self, path: str, query: dict[str, list[str]]):
       if path == "/v1/audio/transcriptions":
         if engine.stt is None:
           return self._send_json(503, {"error": "stt model not loaded"})
@@ -666,11 +738,14 @@ def make_handler(engine: VoiceEngine, api_key: str):
           return self._send_json(400, {"error": "invalid sample_rate"})
         try:
           samples, sr = decode_audio_payload(raw, default_rate=default_sr)
+        except (ValueError, wave.Error, EOFError) as exc:
+          return self._send_json(400, {"error": str(exc)})
+        try:
           t0 = time.monotonic()
           text = engine.stt.transcribe(samples, sample_rate=sr)
           elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
         except Exception as exc:
-          return self._send_json(400, {"error": str(exc)})
+          return self._send_json(500, {"error": str(exc)})
         return self._send_json(200, {"text": text, "elapsed_ms": elapsed_ms})
 
       if path == "/v1/audio/speech":
@@ -688,7 +763,7 @@ def make_handler(engine: VoiceEngine, api_key: str):
         text = str(payload.get("input") or "").strip()
         if len(text) > MAX_TEXT_CHARS:
           return self._send_json(400, {"error": f"input exceeds {MAX_TEXT_CHARS} characters"})
-        voice = str(payload.get("voice") or "af_heart")
+        voice = str(payload.get("voice") or "woman")
         fmt = str(payload.get("response_format") or "pcm").lower()
         if fmt not in ("pcm", "wav"):
           return self._send_json(400, {"error": f"unsupported response_format: {fmt} (supported: pcm, wav)"})
@@ -721,10 +796,10 @@ def make_handler(engine: VoiceEngine, api_key: str):
         reset = (query.get("reset") or ["0"])[0] in ("1", "true", "yes")
         if not raw and reset:
           engine.vad.reset(session_id)
-          return self._send_json(200, {"prob": 0.0, "speech": False})
+          return self._send_json(200, {"prob": 0.0, "speech": False, "pending": False})
         samples = pcm_s16_to_float32(raw)
-        prob = engine.vad.score(samples, session_id=session_id, reset=reset)
-        return self._send_json(200, {"prob": round(prob, 4), "speech": prob >= 0.5})
+        prob, pending = engine.vad.score(samples, session_id=session_id, reset=reset)
+        return self._send_json(200, {"prob": round(prob, 4), "speech": prob >= 0.5, "pending": pending})
 
       if path == "/v1/audio/turn":
         if engine.turn is None:
@@ -753,9 +828,33 @@ def make_handler(engine: VoiceEngine, api_key: str):
           200, {"complete": prob >= threshold, "probability": round(prob, 4), "elapsed_ms": elapsed_ms}
         )
 
-      return self._send_json(404, {"error": "not found"})
-
   return Handler
+
+
+class VoiceHTTPServer(http.server.ThreadingHTTPServer):
+  allow_reuse_address = True
+  daemon_threads = True
+  request_queue_size = MAX_CONNECTIONS
+
+  def __init__(self, *a, **kw):
+    super().__init__(*a, **kw)
+    self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+  def process_request(self, request, client_address):
+    if not self._slots.acquire(blocking=False):
+      self.shutdown_request(request)
+      return
+    try:
+      super().process_request(request, client_address)
+    except BaseException:
+      self._slots.release()
+      raise
+
+  def process_request_thread(self, request, client_address):
+    try:
+      super().process_request_thread(request, client_address)
+    finally:
+      self._slots.release()
 
 
 def read_key(args) -> str:
@@ -766,13 +865,23 @@ def read_key(args) -> str:
 
 def main() -> int:
   parser = argparse.ArgumentParser(prog="voice-server")
+  parser.add_argument("--health-check", nargs="?", const="http://127.0.0.1:8086/health", default=None, help="Probe /health using VOICE_API_KEY and exit")
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8086)
-  parser.add_argument("--models", required=True)
+  parser.add_argument("--models", default="")
   parser.add_argument("--alias", default="parakeet-kokoro-voice")
   parser.add_argument("--api-key-file", default="")
   parser.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto)")
   args = parser.parse_args()
+
+  if args.health_check is not None:
+    hc_argv = [args.health_check]
+    if args.api_key_file:
+      hc_argv.extend(["--api-key-file", args.api_key_file])
+    return _run_health_check(hc_argv)
+
+  if not args.models:
+    parser.error("--models is required")
 
   api_key = read_key(args)
   if not api_key:
@@ -787,32 +896,7 @@ def main() -> int:
     flush=True,
   )
 
-  class Server(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-    request_queue_size = MAX_CONNECTIONS
-
-    def __init__(self, *a, **kw):
-      super().__init__(*a, **kw)
-      self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-
-    def process_request(self, request, client_address):
-      if not self._slots.acquire(blocking=False):
-        self.shutdown_request(request)
-        return
-      try:
-        super().process_request(request, client_address)
-      except BaseException:
-        self._slots.release()
-        raise
-
-    def process_request_thread(self, request, client_address):
-      try:
-        super().process_request_thread(request, client_address)
-      finally:
-        self._slots.release()
-
-  server = Server((args.host, args.port), make_handler(engine, api_key))
+  server = VoiceHTTPServer((args.host, args.port), make_handler(engine, api_key))
 
   def stop(*_):
     threading.Thread(target=server.shutdown, daemon=True).start()
