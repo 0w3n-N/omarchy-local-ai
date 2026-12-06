@@ -67,6 +67,18 @@ OMARCHY_VOICE_PRESETS: dict[str, str] = {
   "man": "am_michael",
 }
 
+OPENAI_VOICE_ALIASES: dict[str, str] = {
+  "alloy": "af_heart",
+  "ash": "am_adam",
+  "coral": "af_bella",
+  "echo": "am_echo",
+  "fable": "bf_emma",
+  "nova": "af_nova",
+  "onyx": "am_michael",
+  "sage": "af_sarah",
+  "shimmer": "af_sky",
+}
+
 
 def detect_threads() -> int:
   try:
@@ -105,7 +117,11 @@ def discover_models(models_dir: Path) -> dict[str, list[str]]:
       found["tts"] = [p.relative_to(models_dir).as_posix() for p in (mdl, voices, tok)]
       break
 
-  for candidate in (models_dir / "onnx" / "model.onnx", *sorted(models_dir.rglob("silero_vad*.onnx"))):
+  for candidate in (
+    models_dir / "onnx" / "model.onnx",
+    models_dir / "vad" / "onnx" / "model.onnx",
+    *sorted(models_dir.rglob("silero_vad*.onnx")),
+  ):
     if candidate.is_file():
       found["vad"] = [candidate.relative_to(models_dir).as_posix()]
       break
@@ -296,7 +312,8 @@ def compute_whisper_log_mel(
     arr = arr[-max_samples:]
   elif arr.shape[0] < max_samples:
     padded = np.zeros(max_samples, dtype=np.float32)
-    padded[-arr.shape[0] :] = arr
+    if arr.shape[0] > 0:
+      padded[-arr.shape[0] :] = arr
     arr = padded
   pad = n_fft // 2
   padded_sig = np.pad(arr, (pad, pad), mode="reflect")
@@ -445,11 +462,15 @@ class KokoroTTSEngine:
   def _resolve_voice(self, voice: str) -> tuple[int, str]:
     key = (voice or "woman").strip()
     if key.isdigit():
-      sid = max(0, min(int(key), self._voices.shape[0] - 1))
+      sid = int(key)
+      if not (0 <= sid < self._voices.shape[0]):
+        raise ValueError(f"unsupported voice index: {voice}")
       return sid, "en-us"
-    mapped = OMARCHY_VOICE_PRESETS.get(key.lower(), key)
-    sid = self._speaker_map.get(mapped, self._speaker_map.get("af_heart", 0))
-    sid = max(0, min(sid, self._voices.shape[0] - 1))
+    low = key.lower()
+    mapped = OMARCHY_VOICE_PRESETS.get(low) or OPENAI_VOICE_ALIASES.get(low, key)
+    if mapped not in self._speaker_map:
+      raise ValueError(f"unsupported voice: {voice}")
+    sid = max(0, min(self._speaker_map[mapped], self._voices.shape[0] - 1))
     espeak_lang = "en-gb" if mapped.startswith(("bf_", "bm_")) else "en-us"
     return sid, espeak_lang
 
@@ -659,9 +680,13 @@ def make_handler(engine: VoiceEngine, api_key: str):
           return self._send_json(400, {"error": "invalid json"})
         if not isinstance(payload, dict):
           return self._send_json(400, {"error": "json object required"})
-        text = str(payload.get("input") or "").strip()[:MAX_TEXT_CHARS]
+        text = str(payload.get("input") or "").strip()
+        if len(text) > MAX_TEXT_CHARS:
+          return self._send_json(400, {"error": f"input exceeds {MAX_TEXT_CHARS} characters"})
         voice = str(payload.get("voice") or "af_heart")
         fmt = str(payload.get("response_format") or "pcm").lower()
+        if fmt not in ("pcm", "wav"):
+          return self._send_json(400, {"error": f"unsupported response_format: {fmt} (supported: pcm, wav)"})
         try:
           speed = float(payload.get("speed", 1.08))
           if not math.isfinite(speed):
@@ -672,6 +697,8 @@ def make_handler(engine: VoiceEngine, api_key: str):
           t0 = time.monotonic()
           pcm = engine.tts.synthesize(text, voice=voice, speed=speed)
           elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        except ValueError as exc:
+          return self._send_json(400, {"error": str(exc)})
         except Exception as exc:
           return self._send_json(500, {"error": str(exc)})
         headers = {"X-Sample-Rate": str(TTS_SAMPLE_RATE), "X-Elapsed-Ms": str(elapsed_ms)}
@@ -710,6 +737,8 @@ def make_handler(engine: VoiceEngine, api_key: str):
           samples, rate = decode_audio_payload(raw, default_rate=STT_SAMPLE_RATE)
         except (ValueError, wave.Error, EOFError) as exc:
           return self._send_json(400, {"error": f"invalid audio: {exc}"})
+        if samples.size == 0:
+          return self._send_json(400, {"error": "empty audio payload"})
         if rate != STT_SAMPLE_RATE:
           samples = _resample_linear(samples, rate, STT_SAMPLE_RATE)
         t0 = time.monotonic()
