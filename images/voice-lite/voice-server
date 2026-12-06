@@ -51,6 +51,8 @@ VAD_FRAME_SAMPLES = 512
 VAD_CONTEXT_SAMPLES = 64
 MAX_JSON_BYTES = 1 << 20
 MAX_AUDIO_BYTES = 16 << 20
+MAX_VAD_AUDIO_BYTES = 160 * 1024
+MAX_TURN_AUDIO_BYTES = 512 * 1024
 MAX_TEXT_CHARS = 8192
 MAX_VAD_SESSIONS = 16
 MAX_CONNECTIONS = 32
@@ -229,21 +231,36 @@ def extract_multipart_parts(body: bytes, content_type: str) -> dict[str, bytes]:
   return parts
 
 
-def phonemize_with_espeak(text: str, espeak_voice: str = "en-us") -> str:
-  """Convert text to IPA via espeak-ng while preserving clause punctuation."""
-  parts = _PUNCT_SPLIT_RE.split(text)
-  word_spans = [p.strip() for i, p in enumerate(parts) if i % 2 == 0 and p.strip()]
-  if not word_spans:
-    return ""
+def _resample_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+  if src_rate == dst_rate or samples.size == 0:
+    return samples
+  dst_len = max(1, int(round(samples.size * (dst_rate / float(src_rate)))))
+  src_idx = np.linspace(0.0, max(0, samples.size - 1), num=dst_len, dtype=np.float32)
+  return np.interp(src_idx, np.arange(samples.size, dtype=np.float32), samples).astype(np.float32)
+
+
+def _espeak_lines(text: str, espeak_voice: str) -> list[str]:
   proc = subprocess.run(
     ["espeak-ng", "-v", espeak_voice, "-q", "--ipa", "--stdin"],
-    input="\n".join(word_spans) + "\n",
+    input=text,
     capture_output=True,
     text=True,
     check=True,
     timeout=15,
   )
-  ipa_lines = [_SPACE_RE.sub(" ", line).strip() for line in proc.stdout.splitlines()]
+  return [s for s in (_SPACE_RE.sub(" ", line).strip() for line in proc.stdout.splitlines()) if s]
+
+
+def phonemize_with_espeak(text: str, espeak_voice: str = "en-us") -> str:
+  """Convert text to IPA via espeak-ng while preserving inline clause punctuation."""
+  parts = _PUNCT_SPLIT_RE.split(text)
+  word_spans = [p.strip() for i, p in enumerate(parts) if i % 2 == 0 and p.strip()]
+  if not word_spans:
+    return ""
+  # Blank lines force paragraph breaks in espeak-ng --stdin so spans never merge into one line.
+  ipa_lines = _espeak_lines("\n\n".join(word_spans) + "\n\n", espeak_voice)
+  if len(ipa_lines) != len(word_spans):
+    ipa_lines = [" ".join(_espeak_lines(span + "\n\n", espeak_voice)) for span in word_spans]
   out: list[str] = []
   span_idx = 0
   for i, part in enumerate(parts):
@@ -703,9 +720,9 @@ def make_handler(engine: VoiceEngine, api_key: str):
       if path == "/v1/audio/vad":
         if engine.vad is None:
           return self._send_json(503, {"error": "vad model not loaded"})
-        raw = self._read_body(MAX_AUDIO_BYTES)
+        raw = self._read_body(MAX_VAD_AUDIO_BYTES)
         if raw is None:
-          return self._send_json(400, {"error": "invalid body"})
+          return self._send_json(400, {"error": "invalid or oversized VAD audio body"})
         session_id = str(self.headers.get("X-Voice-Session") or "default")[:64]
         reset = (query.get("reset") or ["0"])[0] in ("1", "true", "yes")
         if not raw and reset:
@@ -718,16 +735,21 @@ def make_handler(engine: VoiceEngine, api_key: str):
       if path == "/v1/audio/turn":
         if engine.turn is None:
           return self._send_json(503, {"error": "turn model not loaded"})
-        raw = self._read_body(MAX_AUDIO_BYTES)
+        raw = self._read_body(MAX_TURN_AUDIO_BYTES)
         if raw is None:
-          return self._send_json(400, {"error": "invalid body"})
+          return self._send_json(400, {"error": "invalid or oversized turn audio body"})
         try:
           threshold = float((query.get("threshold") or ["0.55"])[0])
           if not math.isfinite(threshold):
             threshold = 0.55
         except ValueError:
           threshold = 0.55
-        samples, _ = decode_audio_payload(raw, default_rate=STT_SAMPLE_RATE)
+        try:
+          samples, rate = decode_audio_payload(raw, default_rate=STT_SAMPLE_RATE)
+        except (ValueError, wave.Error, EOFError) as exc:
+          return self._send_json(400, {"error": f"invalid audio: {exc}"})
+        if rate != STT_SAMPLE_RATE:
+          samples = _resample_linear(samples, rate, STT_SAMPLE_RATE)
         t0 = time.monotonic()
         prob = engine.turn.predict(samples)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)

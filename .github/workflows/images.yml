@@ -243,18 +243,19 @@ jobs:
             exit 1
           fi
 
-      - name: Check voice-server enforces Bearer key under read-only root
+      - name: Check voice-server enforces Bearer key and phonemizer under read-only root
         if: matrix.name == 'voice-lite'
         env:
           TAG: ${{ steps.name.outputs.tag }}
         run: |
           podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --entrypoint sh "$TAG" -c '
             mkdir -p /tmp/empty-models
+            VOICE_API_KEY= voice-server --host 127.0.0.1 --port 8087 --models /tmp/empty-models 2>/dev/null && empty=started || empty=refused
             VOICE_API_KEY=right voice-server --host 127.0.0.1 --port 8086 --models /tmp/empty-models >/dev/null 2>&1 &
             for _ in $(seq 20); do curl -s -o /dev/null http://127.0.0.1:8086/health && break; sleep 0.25; done
             code() { curl -s -o /dev/null -w "%{http_code}" "$@" http://127.0.0.1:8086/health; }
             none=$(code); wrong=$(code -H "Authorization: Bearer wrong"); right=$(code -H "Authorization: Bearer right")
-            VOICE_API_KEY= voice-server --models /tmp/empty-models 2>/dev/null && empty=started || empty=refused
+            python3 -c "import importlib.machinery, importlib.util; loader = importlib.machinery.SourceFileLoader(\"vs\", \"/usr/bin/voice-server\"); spec = importlib.util.spec_from_loader(\"vs\", loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); ipa = m.phonemize_with_espeak(\"Hello, how are you? Goodbye.\"); assert \",\" in ipa and \"?\" in ipa and ipa.index(\",\") < ipa.index(\"?\") < ipa.rindex(\".\"), repr(ipa); assert not ipa.endswith(\",?.\"), repr(ipa)"
             echo "no key $none, wrong key $wrong, right key $right, empty key $empty"
             [ "$none" = 401 ] && [ "$wrong" = 401 ] && [ "$right" = 200 ] && [ "$empty" = refused ]'
 
