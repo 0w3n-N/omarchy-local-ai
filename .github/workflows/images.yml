@@ -243,12 +243,14 @@ jobs:
             exit 1
           fi
 
-      - name: Check voice-server auth, audio helpers, and phonemizer under read-only root
+      - name: Check voice-server auth, ONNX sessions, audio routes, and phonemizer under read-only root
         if: matrix.name == 'voice-lite'
         env:
           TAG: ${{ steps.name.outputs.tag }}
         run: |
-          podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --entrypoint sh "$TAG" -ec '
+          podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD/images/voice-lite/smoke_test.py:/smoke_test.py:ro" \
+            --entrypoint sh "$TAG" -ec '
             mkdir -p /tmp/empty-models
             if VOICE_API_KEY= voice-server --host 127.0.0.1 --port 8087 --models /tmp/empty-models 2>/dev/null; then
               echo "empty key unexpectedly started" >&2; exit 1
@@ -261,27 +263,7 @@ jobs:
             [ "$none" = 401 ]
             [ "$wrong" = 401 ]
             [ "$right" = 200 ]
-            python3 -c "if True:
-              import importlib.machinery, importlib.util, numpy as np
-              from pathlib import Path
-              loader = importlib.machinery.SourceFileLoader(\"vs\", \"/usr/bin/voice-server\")
-              spec = importlib.util.spec_from_loader(\"vs\", loader)
-              m = importlib.util.module_from_spec(spec)
-              loader.exec_module(m)
-              ipa = m.phonemize_with_espeak(\"Hello, how are you? Goodbye.\")
-              assert \",\" in ipa and \"?\" in ipa and ipa.index(\",\") < ipa.index(\"?\") < ipa.rindex(\".\"), repr(ipa)
-              assert not ipa.endswith(\",?.\"), repr(ipa)
-              fb = m.whisper_mel_filterbank()
-              assert m.compute_whisper_log_mel(np.zeros(0, dtype=np.float32), fb).shape == (1, 80, 800)
-              assert m.compute_whisper_log_mel(np.zeros(1600, dtype=np.float32), fb).shape == (1, 80, 800)
-              wav48 = m.pcm_s16_to_wav(b\"\\x00\\x01\" * 480, 48000)
-              s48, r48 = m.decode_audio_payload(wav48)
-              assert r48 == 48000 and m._resample_linear(s48, r48, 16000).size == 160
-              root = Path(\"/tmp/layout-check\")
-              (root / \"vad\" / \"onnx\").mkdir(parents=True)
-              (root / \"vad\" / \"onnx\" / \"model.onnx\").write_bytes(b\"x\")
-              assert m.discover_models(root)[\"vad\"] == [\"vad/onnx/model.onnx\"]
-            "'
+            python3 /smoke_test.py'
 
       # The Vulkan images run on AMD and Intel GPUs alike, through Mesa's RADV and ANV.
       - name: Check the image carries Mesa's AMD and Intel drivers
