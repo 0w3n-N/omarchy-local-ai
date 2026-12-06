@@ -3117,9 +3117,11 @@ def http_status(url, key=None, timeout=10):
 # checked by the state of the model it loaded instead. acestep.cpp's ace-server, sa3-server and
 # voice-server are checked by the models they discovered under /models.
 STATUS_PATHS = {"sdcpp": "/sdcpp/v1/models/status", "acestep": "/props", "sa3": "/props", "voice": "/props"}
-ACESTEP_PARTS = ("lm", "embedding", "dit", "vae")
-SA3_PARTS = ("dit", "decoder", "text_encoder", "tokenizer")
-VOICE_PARTS = ("stt", "tts")
+PROPS_PARTS = {
+  "acestep": ("lm", "embedding", "dit", "vae"),
+  "sa3": ("dit", "decoder", "text_encoder", "tokenizer"),
+  "voice": ("stt", "tts", "vad", "turn"),
+}
 
 
 def post_start_checks(rid, key, runtime=None):
@@ -3144,7 +3146,7 @@ def post_start_checks(rid, key, runtime=None):
     if state != "ready":
       raise LocalError(f"Port {port_for(rid)} reports its image model {state or 'in an unknown state'}, not ready")
     return
-  if api in ("acestep", "sa3", "voice"):
+  if api in PROPS_PARTS:
     try:
       parsed = json.loads(body)
       found = parsed.get("models") if isinstance(parsed, dict) else None
@@ -3152,8 +3154,7 @@ def post_start_checks(rid, key, runtime=None):
       found = None
     if not isinstance(found, dict):
       found = {}
-    parts = {"acestep": ACESTEP_PARTS, "sa3": SA3_PARTS, "voice": VOICE_PARTS}[api]
-    missing = [part for part in parts if not found.get(part)]
+    missing = [part for part in PROPS_PARTS[api] if not found.get(part)]
     if missing:
       if api == "voice":
         raise LocalError(f"Port {port_for(rid)} found no {', '.join(missing)} model for voice")

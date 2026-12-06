@@ -5,9 +5,9 @@
 # Kept by hand, and what the agents panel puts forward: any recipe whose runtime runs on a machine
 # and that fits it can be added from Local AI, but only these are recommended. A recipe may be listed
 # only for GPUs it has a measurement record for.
-# `recipes` are text models: the agents' default and `use best text`. `images`, `videos` and `music`
-# list the models recommended beside them for each kind, `use best <kind>`, in the same
-# order of preference, and never compete with `recipes` or each other.
+# `recipes` are text models: the agents' default and `use best text`. `images`, `videos`, `music`
+# and `voice` list the models recommended beside them for each kind, `use best <kind>`, in the
+# same order of preference, and never compete with `recipes` or each other.
 
 # On 32 GB Strix Halo, Inkling 2 Mini's GSQ-RCO IQ3_S build fits in the ~23 GiB left beside
 # the desktop (131K context via Vulkan RADV), alongside pictures and songs. Bigger Strix Halo
@@ -154,9 +154,8 @@ images = ["flux2-klein-4b-sdcpp-cuda-x86", "z-image-turbo-sdcpp-cuda-x86"]
 music = ["ace-step-1.5-turbo-acestep-cuda-x86"]
 
 # Universal CPU full-duplex voice fallback (Parakeet TDT 0.6B v3 INT8 + Kokoro-82M + Silero VAD v5 +
-# Smart Turn v3.2): runs on any x86_64 or aarch64 machine with >= 10 GiB RAM (~1.2 GiB footprint,
-# ~160 ms STT, ~6x real-time TTS) and serves as the default `use best voice` pick whenever a machine's
-# GPU class has no GPU voice model of its own.
+# Smart Turn v3.2): runs on any x86_64 or aarch64 machine with no GPU required, and serves as the
+# default `use best voice` pick whenever a machine's GPU class has no GPU voice model of its own.
 [[class]]
 gpu = "cpu"
 ram_class = 32

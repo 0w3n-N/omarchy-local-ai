@@ -1,7 +1,6 @@
 # Universal CPU full-duplex voice stack: NVIDIA Parakeet TDT 0.6B v3 INT8 (STT),
 # Kokoro-82M v1.0 (TTS), Silero VAD v5, and Smart Turn v3.2. Runs on any x86_64 or
-# aarch64 machine with no GPU required in ~1.2 GiB RAM, with ~160 ms transcription
-# and ~6x real-time speech synthesis.
+# aarch64 machine with no GPU required.
 name = "Parakeet + Kokoro Voice"
 vendor = "omarchy"
 kind = "voice"
