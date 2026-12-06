@@ -24,8 +24,10 @@ model = "Inkling-2-Mini-NVFP4-MX8.basalt"
 
 # Basalt places what the card has free: the experts that do not fit stay in page-locked RAM, computed by the CPU, and
 # the ones a conversation uses are copied onto the card as room allows. Measured on a Razer Blade 18 (RTX 5090 Laptop
-# 24 GB, desktop on the Intel iGPU): 22.3 GiB VRAM peak and 16.5 GiB of RAM, decoding 202 tok/s on a short prompt, 190
-# after a 38.6K-token prompt read at 7,727 tok/s, and 321 on a code edit.
+# 24 GB, desktop on the Intel iGPU): 22.2 GiB VRAM peak and 16.5 GiB of RAM, decoding 206 tok/s on a short prompt, 188
+# after a 38.6K-token prompt read at 7,753 tok/s, and 322 on a code edit.
+# The smaller cards' figures and the RAM peaks come from the locally built image of the same commit, which the
+# published one matched within noise on the full card.
 [[variant]]
 ctx = 262144
 peak_ram_gib = 18
@@ -62,7 +64,7 @@ temperature = 1.0
 top_p = 1.0
 top_k = 0
 
-# int8 KV, as upstream's community runs use, and image input, which Basalt leaves off unless asked for: dynamic reads
-# an image inside the engine on borrowed expert-cache slots, holding no VRAM between images.
+# int8 KV, as upstream's community runs use. Vision stays off (Basalt's default) while images decode to "!", so the
+# server refuses an image rather than answer it with garbage; `--vision dynamic` comes back with images.
 [server]
-args = ["--kv", "int8", "--vision", "dynamic"]
+args = ["--kv", "int8"]
