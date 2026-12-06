@@ -1653,24 +1653,18 @@ def resolve_best(catalog, profile, gpu=None, ctx=None, field="recipes"):
   `field` is the class's list to choose from: its text recipes, or another kind's list (BEST_FIELDS)."""
   if gpu is not None:
     return _resolve_class(catalog, profile, gpu, ctx, field)
-  gpus = sorted(profile["gpus"], key=gpu_rank, reverse=True)
+  candidates = sorted(profile["gpus"], key=gpu_rank, reverse=True)
   cpu = cpu_device(profile)
-  cpu_entry = match_class(catalog.best, profile, cpu, field)
-  if not gpus:
-    if cpu_entry is not None:
-      return _resolve_class(catalog, profile, cpu, ctx, field)
+  if match_class(catalog.best, profile, cpu, field) is not None:
+    candidates.append(cpu)
+  if not candidates:
     raise LocalError("No supported GPU found on this machine")
   failures = []
-  for candidate in gpus:
+  for candidate in candidates:
     try:
       return _resolve_class(catalog, profile, candidate, ctx, field)
     except LocalError as error:
       failures.append((candidate, error))
-  if cpu_entry is not None:
-    try:
-      return _resolve_class(catalog, profile, cpu, ctx, field)
-    except LocalError as error:
-      failures.append((cpu, error))
   # The most telling failure: the first candidate that has a recommendation for this field (else any).
   classed = [error for candidate, error in failures if match_class(catalog.best, profile, candidate, field)]
   if not classed:
@@ -1719,9 +1713,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
   best_ids = set()
   for field in BEST_FIELDS.values():
     try:
-      best_rid, _, _, best_gpu = resolve_best(catalog, profile, field=field)
-      if gpu or best_gpu["family"] == "cpu":
-        best_ids.add(best_rid)
+      best_ids.add(resolve_best(catalog, profile, field=field)[0])
     except LocalError:
       pass
   for rid in sorted(catalog.recipes):
