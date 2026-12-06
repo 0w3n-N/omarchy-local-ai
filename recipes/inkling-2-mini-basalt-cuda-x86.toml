@@ -22,8 +22,10 @@ model = "Inkling-2-Mini-NVFP4-MX8.basalt"
 
 # Basalt places what the card has free: the experts that do not fit stay in page-locked RAM, computed by the CPU, and
 # the ones a conversation uses are copied onto the card as room allows. Measured on a Razer Blade 18 (RTX 5090 Laptop
-# 24 GB, desktop on the Intel iGPU): 22.3 GiB VRAM peak and 16.5 GiB of RAM, decoding 202 tok/s on a short prompt, 190
-# after a 38.6K-token prompt read at 7,727 tok/s, and 321 on a code edit.
+# 24 GB, desktop on the Intel iGPU): 22.2 GiB VRAM peak, decoding 206 tok/s on a short prompt, 190 after a 38.6K-token
+# prompt read at 7,748 tok/s, and 325 on a code edit. The smaller cards' figures and the RAM peaks come from a local
+# build of the same commit before the patch that fixed "!" with experts in RAM, measured on text; with the patch, text
+# and images answer correctly with as little as 3 GiB of the model on the card.
 [[variant]]
 ctx = 262144
 peak_ram_gib = 18

@@ -123,9 +123,9 @@ images = ["flux2-klein-4b-sdcpp", "z-image-turbo-sdcpp"]
 music = ["ace-step-1.5-turbo-acestep"]
 
 # On an RTX 5090 Laptop (24 GB VRAM, hybrid display on iGPU leaving ~23.5 GiB free), Qwen4 35B-A3B leads on
-# Basalt: NVFP4 experts and a DFlash 2 drafter decode at 381 tok/s on a short prompt and 312 tok/s on a 32K one,
+# Basalt: NVFP4 experts and a DFlash 2 drafter decode at 380 tok/s on a short prompt and 313 tok/s on a 32K one,
 # with the full 262K window, where llama.cpp manages 180 and 166 in a 96K window (it stays ahead on code edits,
-# 946 to 692, by copying from the prompt). Basalt's answers match llama.cpp's within noise (GSM8K 243 to 245 of
+# 946 to 691, by copying from the prompt). Basalt's answers match llama.cpp's within noise (GSM8K 243 to 245 of
 # 250, HumanEval 157 to 158 of 164, and two blind judges scored Omarchy's make tasks a tie). On llama.cpp Qwen4
 # outscored Inkling 2 Mini there, 7.5 to 6.6, though only by one game Inkling left unbuilt. Basalt holds ~33 GiB
 # of host RAM, about half of it the experts that don't fit on the card, so it needs 48 GB; below that Inkling 2

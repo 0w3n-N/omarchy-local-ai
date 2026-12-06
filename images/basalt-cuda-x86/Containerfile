@@ -2,8 +2,8 @@
 # runtimes/basalt-cuda-x86.toml runs it, published as ghcr.io/omacom/omarchy-local-ai/basalt-cuda-x86.
 # Built from jesdga95/basalt at a pinned commit of main: Qwen4-35B-A3B and its DFlash 2 drafter landed after v0.6.2.
 # patches/ carries one later upstream commit, 828b2434, which stops Inkling 2 Mini decoding "!" when part of its experts
-# sit in RAM (jesdga95/basalt#1535); v0.7.0 and main have it too but decode Qwen4 about a fifth slower on an RTX 5090
-# Laptop. Only the Qwen4 and Inkling 2 model families are compiled in.
+# sit in RAM (jesdga95/basalt#1535). No release has it yet, and main at 26b8951 decodes Qwen4 15 to 20% slower on an
+# RTX 5090 Laptop. Only the Qwen4 and Inkling 2 model families are compiled in.
 # The driver's libcuda arrives through CDI; the image carries only the CUDA runtime libraries the engine links,
 # which NVIDIA's CUDA EULA lists as redistributable (Attachment A).
 
