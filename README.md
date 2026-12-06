@@ -22,8 +22,8 @@ The engine reads the catalog beside `agent_local.py`, following the installed en
 ## Catalog layout
 
 - `catalog.toml` — the catalog schema.
-- `best.toml` — ordered recommendations per hardware class: text recipes for the agents, and image models beside them.
-- `recipes/<id>.toml` — kind (text or image), runtime, pinned Hugging Face artifacts, measured context variants, memory peaks and sampling defaults.
+- `best.toml` — ordered recommendations per hardware class: text recipes for the agents, and image, video, music and voice models beside them.
+- `recipes/<id>.toml` — kind (`text`, `image`, `video`, `music` or `voice`), runtime, pinned Hugging Face artifacts, measured context variants, memory peaks and sampling defaults.
 - `runtimes/<id>.toml` — image pinned by digest, the GPUs it works on (`gpus`), input mappings, health probe, post-start check (`api`) and allowlisted run options.
 - `reviews/` — license and behavior reviews for third-party image digests.
 - `measurements/` — speed and memory per chip, which `best.toml` recommends by.
