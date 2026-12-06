@@ -67,18 +67,6 @@ OMARCHY_VOICE_PRESETS: dict[str, str] = {
   "man": "am_michael",
 }
 
-OPENAI_VOICE_ALIASES = {
-  "alloy": "af_heart",
-  "ash": "am_adam",
-  "coral": "af_bella",
-  "echo": "am_echo",
-  "fable": "bf_emma",
-  "nova": "af_nova",
-  "onyx": "am_michael",
-  "sage": "af_sarah",
-  "shimmer": "af_sky",
-}
-
 
 def detect_threads() -> int:
   try:
@@ -100,45 +88,24 @@ def discover_models(models_dir: Path) -> dict[str, list[str]]:
   if not models_dir.is_dir():
     return found
 
-  stt_dir = models_dir / "stt"
-  if stt_dir.is_dir():
-    req = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
-    if all((stt_dir / name).is_file() for name in req):
-      found["stt"] = [f"stt/{name}" for name in req]
-  if not found["stt"]:
-    for enc in sorted(models_dir.rglob("encoder*.onnx")):
-      parent = enc.parent
-      dec = next(iter(sorted(parent.glob("decoder*.onnx"))), None)
-      join = next(iter(sorted(parent.glob("joiner*.onnx"))), None)
-      tok = parent / "tokens.txt"
-      if dec and join and tok.is_file():
-        found["stt"] = [
-          p.relative_to(models_dir).as_posix() for p in (enc, dec, join, tok)
-        ]
-        break
+  for enc in sorted(models_dir.rglob("encoder*.onnx")):
+    parent = enc.parent
+    dec = next(iter(sorted(parent.glob("decoder*.onnx"))), None)
+    join = next(iter(sorted(parent.glob("joiner*.onnx"))), None)
+    tok = parent / "tokens.txt"
+    if dec and join and tok.is_file():
+      found["stt"] = [p.relative_to(models_dir).as_posix() for p in (enc, dec, join, tok)]
+      break
 
-  tts_dir = models_dir / "tts"
-  if tts_dir.is_dir():
-    req = ["model.onnx", "voices.bin", "tokens.txt"]
-    if all((tts_dir / name).is_file() for name in req):
-      found["tts"] = [f"tts/{name}" for name in req]
-  if not found["tts"]:
-    for voices in sorted(models_dir.rglob("voices.bin")):
-      parent = voices.parent
-      mdl = parent / "model.onnx"
-      tok = parent / "tokens.txt"
-      if mdl.is_file() and tok.is_file():
-        found["tts"] = [
-          p.relative_to(models_dir).as_posix() for p in (mdl, voices, tok)
-        ]
-        break
+  for voices in sorted(models_dir.rglob("voices.bin")):
+    parent = voices.parent
+    mdl = parent / "model.onnx"
+    tok = parent / "tokens.txt"
+    if mdl.is_file() and tok.is_file():
+      found["tts"] = [p.relative_to(models_dir).as_posix() for p in (mdl, voices, tok)]
+      break
 
-  for candidate in (
-    models_dir / "onnx" / "model.onnx",
-    models_dir / "vad" / "onnx" / "model.onnx",
-    models_dir / "vad" / "silero_vad.onnx",
-    models_dir / "silero_vad.onnx",
-  ):
+  for candidate in (models_dir / "onnx" / "model.onnx", *sorted(models_dir.rglob("silero_vad*.onnx"))):
     if candidate.is_file():
       found["vad"] = [candidate.relative_to(models_dir).as_posix()]
       break
@@ -480,7 +447,7 @@ class KokoroTTSEngine:
     if key.isdigit():
       sid = max(0, min(int(key), self._voices.shape[0] - 1))
       return sid, "en-us"
-    mapped = OMARCHY_VOICE_PRESETS.get(key.lower()) or OPENAI_VOICE_ALIASES.get(key.lower(), key)
+    mapped = OMARCHY_VOICE_PRESETS.get(key.lower(), key)
     sid = self._speaker_map.get(mapped, self._speaker_map.get("af_heart", 0))
     sid = max(0, min(sid, self._voices.shape[0] - 1))
     espeak_lang = "en-gb" if mapped.startswith(("bf_", "bm_")) else "en-us"
@@ -552,10 +519,7 @@ class ParakeetSTTEngine:
     if samples.size == 0:
       return ""
     with self._lock:
-      text = self._decode(samples, sample_rate, pad_secs=0.35)
-      if not text:
-        text = self._decode(samples, sample_rate, pad_secs=0.60)
-      return text
+      return self._decode(samples, sample_rate, pad_secs=0.40)
 
 
 class VoiceEngine:
@@ -672,8 +636,6 @@ def make_handler(engine: VoiceEngine, api_key: str):
           raw = extracted
         try:
           default_sr = int((query.get("sample_rate") or [STT_SAMPLE_RATE])[0])
-          if not (MIN_AUDIO_RATE <= default_sr <= MAX_AUDIO_RATE):
-            return self._send_json(400, {"error": f"sample_rate must be between {MIN_AUDIO_RATE} and {MAX_AUDIO_RATE}"})
         except ValueError:
           return self._send_json(400, {"error": "invalid sample_rate"})
         try:
