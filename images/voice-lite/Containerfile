@@ -1,0 +1,48 @@
+# Voice Lite CPU server for omarchy-local-ai.
+# Runs Parakeet TDT 0.6B v3 INT8 (STT via sherpa-onnx), Kokoro-82M (TTS via direct
+# ONNX Runtime + espeak-ng), Silero VAD v5, and Smart Turn v3.2 on CPU across both
+# x86_64 and aarch64 with no GPU required. Exposes an authenticated OpenAI-compatible
+# speech HTTP API (/v1/audio/transcriptions, /v1/audio/speech) plus /v1/audio/vad,
+# /v1/audio/turn, /props and /health.
+
+ARG BASE=docker.io/library/python@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39
+ARG BUILD=voice-lite-1
+
+FROM ${BASE} AS build
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir \
+      sherpa-onnx==2.0.3 \
+      onnxruntime==1.32.0 \
+      numpy==2.4.6 \
+ && rm -rf /opt/venv/bin/pip* \
+           /opt/venv/lib/python*/site-packages/pip* \
+           /opt/venv/lib/python*/site-packages/numpy/tests \
+           /opt/venv/lib/python*/site-packages/numpy/_core/tests \
+           /opt/venv/lib/python*/site-packages/numpy/f2py \
+           /opt/venv/lib/python*/site-packages/numpy/testing \
+           /opt/venv/lib/python*/site-packages/numpy/doc \
+           /opt/venv/lib/python*/site-packages/numpy/_core/include \
+           /opt/venv/lib/python*/site-packages/numpy/_core/lib \
+           /opt/venv/lib/python*/site-packages/numpy/random/lib \
+ && find /opt/venv -type d -name __pycache__ -exec rm -rf {} + \
+ && find /opt/venv -type f \( -name '*.pyc' -o -name '*.pyo' -o -name '*.a' \) -delete
+
+FROM ${BASE}
+# espeak-ng phonemizes English/multilingual text to IPA for Kokoro; curl runs the health probe.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends espeak-ng curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/venv /opt/venv
+COPY voice-server /usr/bin/voice-server
+RUN chmod 0755 /usr/bin/voice-server
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai"
+LABEL org.opencontainers.image.description="Voice Lite CPU speech server (Parakeet TDT + Kokoro-82M + Silero VAD + Smart Turn v3.2) for omarchy-local-ai"
+LABEL org.opencontainers.image.licenses="MIT"
+
+EXPOSE 8086
+CMD ["voice-server", "--host", "0.0.0.0", "--port", "8086", "--models", "/models"]
