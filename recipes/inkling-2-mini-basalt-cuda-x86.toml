@@ -49,8 +49,8 @@ peak_gpu_gib = 10.5
 
 # For 16 GB cards in 32 GB machines: at 64K with 14.8 GiB free it peaked at 14.2 GiB and 21.4 GiB of RAM, decoding
 # 139, 117 and 176 tok/s. These three are this laptop's GPU and its 24-core Core Ultra 9 290HX standing in for a
-# smaller card; upstream's community runs on real ones are in the same range (an RTX 5080 at 184 to 240 tok/s in conversation, a
-# 5060 Ti at 105 to 112, a 12 GB 5070 Ti Laptop at 103).
+# smaller card; upstream's community runs on real ones are in the same range (an RTX 5080 at 184 to 240 tok/s in
+# conversation, a 5060 Ti at 105 to 112, a 12 GB 5070 Ti Laptop at 103).
 [[variant]]
 ctx = 65536
 peak_ram_gib = 22
